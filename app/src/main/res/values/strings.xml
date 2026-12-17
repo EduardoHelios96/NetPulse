@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">NetPulse Analyzer</string>
+    <string name="nav_wifi">Wi-Fi</string>
+    <string name="nav_lan">LAN</string>
+    <string name="nav_traffic">Tráfico</string>
+    <string name="nav_stability">Estabilidad</string>
+    <string name="nav_speed">Velocidad</string>
+    <string name="permission_banner_title">Permisos de diagnóstico Wi-Fi requeridos</string>
+    <string name="permission_banner_body">Android exige permiso de ubicación (y dispositivos cercanos en Android 13+) para leer el SSID, BSSID y métricas detalladas de la red Wi-Fi.</string>
+    <string name="permission_grant_cta">Conceder permisos</string>
+    <string name="permission_settings_cta">Abrir ajustes</string>
+    <string name="location_off_banner">Activa el GPS/Ubicación del sistema para que Android permita leer el SSID y BSSID reales.</string>
+    <string name="traffic_privacy_title">Alcance del monitoreo (Sin Root)</string>
+    <string name="traffic_privacy_body">Debido a las restricciones de seguridad de Android sin acceso root, TrafficStats mide únicamente el tráfico de red entrante (Rx) y saliente (Tx) generado por este dispositivo local, no el tráfico global del router.</string>
+</resources>

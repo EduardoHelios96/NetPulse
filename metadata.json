@@ -1,0 +1,6 @@
+{
+  "name": "NetPulse Analyzer",
+  "description": "Real-time Wi-Fi diagnostics, LAN scanner, device traffic monitor, periodic packet-loss detector, and HTTP speed test dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
