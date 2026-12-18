@@ -1,5 +1,9 @@
 package com.example.data
 
+import android.content.Context
+import android.net.ConnectivityManager
+import com.example.model.CaptivePortalUiState
+import com.example.model.CaptivePortalVerdict
 import com.example.model.DnsLeakUiState
 import com.example.model.DnsLeakVerdict
 import com.example.model.LocalizedText
@@ -8,9 +12,11 @@ import com.example.model.TlsHostResult
 import com.example.model.TlsTrustStatus
 import com.example.model.WifiTelemetryState
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URL
 import java.net.UnknownHostException
 import java.security.cert.CertificateException
@@ -114,6 +120,72 @@ class ShieldSecurityRepository {
             results = results,
             errorMessage = null,
         )
+    }
+
+    suspend fun runCaptivePortalAndProxyCheck(context: Context): CaptivePortalUiState = withContext(Dispatchers.IO) {
+        coroutineScope {
+            val proxyDeferred = async { readSystemHttpProxy(context) }
+            val probeDeferred = async { probeCaptivePortalGenerate204() }
+
+            val proxyHostPort = proxyDeferred.await()
+            val (httpCode, locationHeader, errorMsg) = probeDeferred.await()
+
+            classifyCaptivePortal(
+                proxyHostPort = proxyHostPort,
+                httpCode = httpCode,
+                locationHeader = locationHeader,
+                errorDetail = errorMsg,
+            )
+        }
+    }
+
+    private fun readSystemHttpProxy(context: Context): String? {
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val proxy = cm?.defaultProxy ?: return null
+            val host = proxy.host?.takeIf { it.isNotBlank() } ?: return null
+            if (proxy.port > 0) "$host:${proxy.port}" else host
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private data class CaptiveHttpProbeResult(
+        val httpCode: Int?,
+        val locationHeader: String?,
+        val errorMessage: String?,
+    )
+
+    private fun probeCaptivePortalGenerate204(): CaptiveHttpProbeResult {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(CAPTIVE_PORTAL_PROBE_URL).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "NetPulseAnalyzer/1.0")
+                setRequestProperty("Cache-Control", "no-cache")
+            }
+            connection.connect()
+            val code = connection.responseCode
+            val location = connection.getHeaderField("Location")?.takeIf { it.isNotBlank() }
+            CaptiveHttpProbeResult(
+                httpCode = code,
+                locationHeader = location,
+                errorMessage = null,
+            )
+        } catch (e: SocketTimeoutException) {
+            CaptiveHttpProbeResult(null, null, e.localizedMessage ?: "Timeout (4 s)")
+        } catch (e: UnknownHostException) {
+            CaptiveHttpProbeResult(null, null, e.localizedMessage ?: "DNS lookup failed")
+        } catch (e: IOException) {
+            CaptiveHttpProbeResult(null, null, e.localizedMessage ?: e.javaClass.simpleName)
+        } catch (e: Exception) {
+            CaptiveHttpProbeResult(null, null, e.localizedMessage ?: e.javaClass.simpleName)
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     private fun fetchTrace(urlStr: String): TraceResponse? {
@@ -436,6 +508,76 @@ class ShieldSecurityRepository {
                 ?.trim()
                 ?.removeSurrounding("\"")
             return cn?.takeIf { it.isNotBlank() } ?: issuerDn.take(48)
+        }
+
+        private const val CAPTIVE_PORTAL_PROBE_URL = "http://connectivitycheck.gstatic.com/generate_204"
+
+        fun extractLocationDomain(location: String?): String? {
+            if (location.isNullOrBlank()) return null
+            return try {
+                val uri = URI(location.trim())
+                uri.host?.takeIf { it.isNotBlank() } ?: location.trim().take(80)
+            } catch (_: Exception) {
+                location.trim().take(80)
+            }
+        }
+
+        fun classifyCaptivePortal(
+            proxyHostPort: String?,
+            httpCode: Int?,
+            locationHeader: String?,
+            errorDetail: String?,
+        ): CaptivePortalUiState {
+            val redirectDomain = extractLocationDomain(locationHeader)
+            val isRedirectOrPortalPage = httpCode in listOf(200, 301, 302, 303, 307, 308)
+
+            val verdict = when {
+                isRedirectOrPortalPage -> CaptivePortalVerdict.CAPTIVE_PORTAL_DETECTED
+                !proxyHostPort.isNullOrBlank() -> CaptivePortalVerdict.PROXY_ROUTED
+                httpCode == 204 -> CaptivePortalVerdict.CLEAN_DIRECT
+                else -> CaptivePortalVerdict.OFFLINE_OR_ERROR
+            }
+
+            val summary = when (verdict) {
+                CaptivePortalVerdict.CLEAN_DIRECT -> LocalizedText(
+                    es = "Acceso directo a Internet verificado (HTTP 204). Sin portal cautivo ni proxy HTTP activo en el sistema.",
+                    en = "Direct internet access verified (HTTP 204). No captive portal or active system HTTP proxy detected.",
+                )
+                CaptivePortalVerdict.CAPTIVE_PORTAL_DETECTED -> {
+                    val destEs = redirectDomain?.let { " → redirige a '$it'" }.orEmpty()
+                    val destEn = redirectDomain?.let { " → redirects to '$it'" }.orEmpty()
+                    val proxyNoteEs = proxyHostPort?.let { " Además hay un proxy configurado ($it)." }.orEmpty()
+                    val proxyNoteEn = proxyHostPort?.let { " System proxy ($it) is also active." }.orEmpty()
+                    LocalizedText(
+                        es = "Portal cautivo o redirección HTTP detectada (código $httpCode$destEs).$proxyNoteEs Inicia sesión en el portal Wi-Fi o desconfía si estás en red doméstica.",
+                        en = "Captive portal or HTTP redirect detected (status $httpCode$destEn).$proxyNoteEn Sign in to the Wi-Fi portal or investigate if on a home network.",
+                    )
+                }
+                CaptivePortalVerdict.PROXY_ROUTED -> LocalizedText(
+                    es = "Tráfico enrutado mediante proxy HTTP del sistema ($proxyHostPort)${httpCode?.let { " · HTTP $it" }.orEmpty()}. Verifica que este proxy sea legítimo y no una inspección corporativa o MitM no autorizada.",
+                    en = "Traffic is routed through a system HTTP proxy ($proxyHostPort)${httpCode?.let { " · HTTP $it" }.orEmpty()}. Verify this proxy is intentional and not unauthorized traffic inspection.",
+                )
+                CaptivePortalVerdict.OFFLINE_OR_ERROR -> LocalizedText(
+                    es = "No se pudo completar la prueba HTTP 204${httpCode?.let { " (código $it)" }.orEmpty()}${errorDetail?.let { ": $it" }.orEmpty()}. Verifica conectividad o portal bloqueado.",
+                    en = "Could not complete HTTP 204 check${httpCode?.let { " (status $it)" }.orEmpty()}${errorDetail?.let { ": $it" }.orEmpty()}. Verify internet connectivity.",
+                )
+                CaptivePortalVerdict.IDLE -> LocalizedText("", "")
+            }
+
+            return CaptivePortalUiState(
+                isRunning = false,
+                proxyHostPort = proxyHostPort,
+                httpStatusCode = httpCode,
+                redirectLocation = locationHeader,
+                redirectDomain = redirectDomain,
+                verdict = verdict,
+                diagnosticSummary = summary,
+                errorMessage = if (verdict == CaptivePortalVerdict.OFFLINE_OR_ERROR && errorDetail != null) {
+                    LocalizedText(errorDetail, errorDetail)
+                } else {
+                    null
+                },
+            )
         }
 
         private fun formatUtcDate(date: Date): String {

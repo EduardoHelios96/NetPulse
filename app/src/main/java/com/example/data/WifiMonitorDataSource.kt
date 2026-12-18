@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import com.example.model.DiagnosticSeverity
 import com.example.model.LocalizedText
 import com.example.model.SignalQuality
+import com.example.model.WifiBandTransitionEvent
 import com.example.model.WifiEventLog
 import com.example.model.WifiIssue
 import com.example.model.WifiSecurityType
@@ -50,13 +51,17 @@ class WifiMonitorDataSource(
     val state: StateFlow<WifiTelemetryState> = _state.asStateFlow()
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val exactTimeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var tickerJob: Job? = null
+    private var alertExpiryJob: Job? = null
     private var lastKnownIp: String? = null
     private var lastKnownGateway: String? = null
     private var lastKnownBssid: String? = null
     private var lastKnownSsid: String? = null
+    private var lastKnownBand: String? = null
+    private var lastKnownChannel: Int? = null
     private var wasWifiConnected: Boolean = false
     private var lastWifiInfo: WifiInfo? = null
     private var lastLinkProperties: LinkProperties? = null
@@ -70,10 +75,18 @@ class WifiMonitorDataSource(
     fun stop() {
         tickerJob?.cancel()
         tickerJob = null
+        alertExpiryJob?.cancel()
+        alertExpiryJob = null
         networkCallback?.let { cb ->
             runCatching { connectivityManager.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+    }
+
+    fun dismissBandSwitchAlert() {
+        alertExpiryJob?.cancel()
+        alertExpiryJob = null
+        _state.update { it.copy(activeBandSwitchAlert = null) }
     }
 
     fun refreshPermissionAndLocationState() {
@@ -347,9 +360,12 @@ class WifiMonitorDataSource(
 
         val nowMs = System.currentTimeMillis()
         val nowLabel = timeFormat.format(Date(nowMs))
+        val exactNowLabel = exactTimeFormat.format(Date(nowMs))
 
         var dhcpRenewals = _state.value.dhcpRenewalsCount
         val logs = _state.value.eventLog.toMutableList()
+        var bandTransitions = _state.value.bandTransitions
+        var activeAlert = _state.value.activeBandSwitchAlert
 
         if (!wasWifiConnected) {
             logs.add(
@@ -395,21 +411,29 @@ class WifiMonitorDataSource(
                     ),
                 )
             }
-            if (lastKnownBssid != null &&
-                cleanBssid != "--:--:--:--:--:--" &&
-                lastKnownBssid != cleanBssid &&
-                lastKnownSsid == cleanSsid
-            ) {
+            val transitionEvent = detectBandOrBssidTransition(
+                timestampMs = nowMs,
+                timestampLabel = exactNowLabel,
+                previousBand = lastKnownBand,
+                newBand = band,
+                previousChannel = lastKnownChannel,
+                newChannel = channel,
+                previousBssid = lastKnownBssid,
+                newBssid = cleanBssid,
+                previousSsid = lastKnownSsid,
+                newSsid = cleanSsid,
+            )
+            if (transitionEvent != null) {
+                bandTransitions = (listOf(transitionEvent) + bandTransitions).take(15)
+                activeAlert = transitionEvent
+                scheduleBandAlertAutoClear(transitionEvent.id)
                 logs.add(
                     0,
                     WifiEventLog(
                         timestampMs = nowMs,
                         timestampLabel = nowLabel,
-                        message = LocalizedText(
-                            es = "Roaming BSSID detectado: $lastKnownBssid → $cleanBssid",
-                            en = "BSSID roaming detected: $lastKnownBssid → $cleanBssid",
-                        ),
-                        severity = DiagnosticSeverity.INFO,
+                        message = transitionEvent.detail,
+                        severity = if (transitionEvent.isBandSwitch) DiagnosticSeverity.WARNING else DiagnosticSeverity.INFO,
                     ),
                 )
             }
@@ -419,6 +443,8 @@ class WifiMonitorDataSource(
         if (NetworkAddressUtils.isValidUsableIpv4(localIp)) lastKnownIp = localIp
         if (NetworkAddressUtils.isValidUsableIpv4(gatewayIp)) lastKnownGateway = gatewayIp
         if (cleanBssid != "--:--:--:--:--:--") lastKnownBssid = cleanBssid
+        if (band != "--") lastKnownBand = band
+        if (channel != null) lastKnownChannel = channel
         lastKnownSsid = cleanSsid
 
         val updatedHistory = if (liveRssi > -126) {
@@ -472,7 +498,23 @@ class WifiMonitorDataSource(
                 dhcpRenewalsCount = dhcpRenewals,
                 issues = issues,
                 eventLog = logs.take(30),
+                bandTransitions = bandTransitions,
+                activeBandSwitchAlert = activeAlert,
             )
+        }
+    }
+
+    private fun scheduleBandAlertAutoClear(eventId: String) {
+        alertExpiryJob?.cancel()
+        alertExpiryJob = scope.launch(Dispatchers.IO) {
+            delay(12_000L)
+            _state.update { current ->
+                if (current.activeBandSwitchAlert?.id == eventId) {
+                    current.copy(activeBandSwitchAlert = null)
+                } else {
+                    current
+                }
+            }
         }
     }
 
@@ -750,16 +792,8 @@ class WifiMonitorDataSource(
             }
             srSsid == ssid
         }
-        val caps = matching?.capabilities?.uppercase(Locale.US) ?: return WifiSecurityType.UNKNOWN
-        return when {
-            "SAE" in caps || "WPA3" in caps -> WifiSecurityType.WPA3
-            "WPA2" in caps || "RSN" in caps -> WifiSecurityType.WPA2
-            "EAP" in caps -> WifiSecurityType.ENTERPRISE
-            "WPA" in caps -> WifiSecurityType.WPA
-            "WEP" in caps -> WifiSecurityType.WEP
-            "ESS" in caps -> WifiSecurityType.OPEN
-            else -> WifiSecurityType.UNKNOWN
-        }
+        val caps = matching?.capabilities ?: return WifiSecurityType.UNKNOWN
+        return parseCapabilitiesSecurity(caps)
     }
 
     private fun securityAuditNoteFor(type: WifiSecurityType): LocalizedText = when (type) {
@@ -857,6 +891,78 @@ class WifiMonitorDataSource(
             freqMhz in 5160..5885 -> (freqMhz - 5000) / 5
             freqMhz in 5955..7115 -> (freqMhz - 5950) / 5
             else -> null
+        }
+
+        fun parseCapabilitiesSecurity(capabilities: String?): WifiSecurityType {
+            val caps = capabilities?.uppercase(Locale.US) ?: return WifiSecurityType.UNKNOWN
+            return when {
+                "SAE" in caps || "WPA3" in caps -> WifiSecurityType.WPA3
+                "OWE" in caps -> WifiSecurityType.OWE
+                "EAP" in caps -> WifiSecurityType.ENTERPRISE
+                "WPA2" in caps || "RSN" in caps -> WifiSecurityType.WPA2
+                "WPA" in caps -> WifiSecurityType.WPA
+                "WEP" in caps -> WifiSecurityType.WEP
+                "ESS" in caps || caps.isBlank() -> WifiSecurityType.OPEN
+                else -> WifiSecurityType.UNKNOWN
+            }
+        }
+
+        fun detectBandOrBssidTransition(
+            timestampMs: Long,
+            timestampLabel: String,
+            previousBand: String?,
+            newBand: String,
+            previousChannel: Int?,
+            newChannel: Int?,
+            previousBssid: String?,
+            newBssid: String,
+            previousSsid: String?,
+            newSsid: String,
+        ): WifiBandTransitionEvent? {
+            val validPrevBand = previousBand?.takeIf { it != "--" }
+            val validNewBand = newBand.takeIf { it != "--" }
+            val isBandSwitch = validPrevBand != null && validNewBand != null && validPrevBand != validNewBand
+
+            val validPrevBssid = previousBssid?.takeIf { it.isNotBlank() && it != "--:--:--:--:--:--" }
+            val validNewBssid = newBssid.takeIf { it.isNotBlank() && it != "--:--:--:--:--:--" }
+            val isBssidSwitch = validPrevBssid != null && validNewBssid != null &&
+                !validPrevBssid.equals(validNewBssid, ignoreCase = true) &&
+                (previousSsid == null || previousSsid == newSsid)
+
+            if (!isBandSwitch && !isBssidSwitch) return null
+
+            val prevChSuffix = previousChannel?.let { " (Ch $it)" }.orEmpty()
+            val newChSuffix = newChannel?.let { " (Ch $it)" }.orEmpty()
+
+            val detail = when {
+                isBandSwitch && isBssidSwitch -> LocalizedText(
+                    es = "Salto $validPrevBand$prevChSuffix → $validNewBand$newChSuffix · BSSID $validPrevBssid → $validNewBssid",
+                    en = "Switched $validPrevBand$prevChSuffix → $validNewBand$newChSuffix · BSSID $validPrevBssid → $validNewBssid",
+                )
+                isBandSwitch -> LocalizedText(
+                    es = "Salto de banda $validPrevBand$prevChSuffix → $validNewBand$newChSuffix",
+                    en = "Band switch $validPrevBand$prevChSuffix → $validNewBand$newChSuffix",
+                )
+                else -> LocalizedText(
+                    es = "Roaming de AP en $newBand: $validPrevBssid → $validNewBssid",
+                    en = "AP roam on $newBand: $validPrevBssid → $validNewBssid",
+                )
+            }
+
+            return WifiBandTransitionEvent(
+                id = "${timestampMs}_${newBand}_${validNewBssid ?: "na"}",
+                timestampMs = timestampMs,
+                timestampLabel = timestampLabel,
+                previousBand = validPrevBand ?: newBand,
+                newBand = validNewBand ?: previousBand.orEmpty(),
+                previousChannel = previousChannel,
+                newChannel = newChannel,
+                previousBssid = validPrevBssid ?: "--",
+                newBssid = validNewBssid ?: "--",
+                isBandSwitch = isBandSwitch,
+                isBssidSwitch = isBssidSwitch,
+                detail = detail,
+            )
         }
     }
 }

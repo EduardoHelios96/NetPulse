@@ -19,7 +19,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.i18n.LocalAppStrings
+import com.example.model.HistoricalTrafficUiState
 import com.example.model.SpeedTestUiState
+import com.example.model.TrafficHistoryRange
 import com.example.model.TrafficUiState
 
 private enum class SpeedTrafficSubTab {
@@ -31,11 +33,14 @@ private enum class SpeedTrafficSubTab {
 fun SpeedTrafficScreen(
     speedState: SpeedTestUiState,
     trafficState: TrafficUiState,
+    historicalTrafficState: HistoricalTrafficUiState,
     onStartSpeedTest: () -> Unit,
     onCancelSpeedTest: () -> Unit,
     onUpdateEndpoints: (String, String) -> Unit,
     onResetEndpoints: () -> Unit,
     onResetTrafficSession: () -> Unit,
+    onSelectHistoryRange: (TrafficHistoryRange) -> Unit,
+    onOpenUsageAccessSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
@@ -83,7 +88,10 @@ fun SpeedTrafficScreen(
             )
             SpeedTrafficSubTab.TRAFFIC -> TrafficMonitorScreen(
                 state = trafficState,
+                historicalState = historicalTrafficState,
                 onResetSession = onResetTrafficSession,
+                onSelectHistoryRange = onSelectHistoryRange,
+                onOpenUsageAccessSettings = onOpenUsageAccessSettings,
                 modifier = Modifier.weight(1f),
             )
         }

@@ -24,6 +24,8 @@ class WifiChannelAnalyzer(
     private val wifiManager =
         context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
+    private val scanTimeFormat = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+
     suspend fun analyzeChannels(
         currentChannel: Int?,
         connectedBssid: String? = null,
@@ -33,6 +35,8 @@ class WifiChannelAnalyzer(
             return@withContext ChannelScanUiState(
                 hasScannedOnce = true,
                 channels24Ghz = compute24GhzCongestion(emptyList(), currentChannel),
+                nearbyNetworks = emptyList(),
+                usedCachedScanResults = false,
                 recommendation24Ghz = LocalizedText(
                     es = "Concede permisos de Ubicación / Wi-Fi cercanos para analizar el espectro.",
                     en = "Grant Location / Nearby Wi-Fi permissions to scan the wireless spectrum.",
@@ -48,12 +52,15 @@ class WifiChannelAnalyzer(
             )
         }
 
-        val scanResults = fetchScanResults()
+        val (scanResults, usedCached) = fetchScanResults()
+        val scanTime = scanTimeFormat.format(java.util.Date())
         buildChannelState(
             results = scanResults,
             currentChannel = currentChannel,
             connectedBssid = connectedBssid,
             connectedSsid = connectedSsid,
+            usedCachedResults = usedCached,
+            lastScanTimeLabel = scanTime,
         )
     }
 
@@ -73,10 +80,16 @@ class WifiChannelAnalyzer(
         return fine && nearby
     }
 
-    private suspend fun fetchScanResults(): List<ScanResult> {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            @Suppress("DEPRECATION")
-            runCatching { wifiManager.startScan() }
+    private suspend fun fetchScanResults(): Pair<List<ScanResult>, Boolean> {
+        @Suppress("DEPRECATION")
+        val scanTriggered = runCatching { wifiManager.startScan() }.getOrDefault(false)
+
+        if (!scanTriggered && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val cached = runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
+            return cached to true
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && scanTriggered) {
             val callbackResults = withTimeoutOrNull(1800L) {
                 suspendCancellableCoroutine { cont ->
                     val executor = java.util.concurrent.Executor { it.run() }
@@ -97,12 +110,15 @@ class WifiChannelAnalyzer(
                     }
                 }
             }
-            if (!callbackResults.isNullOrEmpty()) return callbackResults
-        } else {
-            @Suppress("DEPRECATION")
-            runCatching { wifiManager.startScan() }
+            if (!callbackResults.isNullOrEmpty()) {
+                return callbackResults to false
+            }
+            val fallback = runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
+            return fallback to (callbackResults == null)
         }
-        return runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
+
+        val list = runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
+        return list to (!scanTriggered && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
     }
 
     companion object {
@@ -120,53 +136,103 @@ class WifiChannelAnalyzer(
             currentChannel: Int?,
             connectedBssid: String? = null,
             connectedSsid: String? = null,
+            usedCachedResults: Boolean = false,
+            lastScanTimeLabel: String? = null,
         ): ChannelScanUiState {
             val normalizedTargetBssid = connectedBssid
                 ?.takeIf { it.isNotBlank() && it != "--:--:--:--:--:--" && it != "02:00:00:00:00:00" }
                 ?.lowercase()
 
-            val spectrumItems = results.mapNotNull { sr ->
-                val ch = WifiMonitorDataSource.frequencyToChannel(sr.frequency) ?: return@mapNotNull null
+            val spectrumItems = mutableListOf<ChannelApSpectrumItem>()
+            val nearbyRaw = mutableListOf<com.example.model.NearbyWifiNetwork>()
+
+            results.forEach { sr ->
+                val ch = WifiMonitorDataSource.frequencyToChannel(sr.frequency) ?: return@forEach
                 val band = WifiMonitorDataSource.frequencyToBandLabel(sr.frequency)
-                if (band != "2.4 GHz" && band != "5 GHz") return@mapNotNull null
+                if (band != "2.4 GHz" && band != "5 GHz" && band != "6 GHz") return@forEach
 
                 @Suppress("DEPRECATION")
-                val ssidName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    sr.wifiSsid?.toString()?.trim('"')?.ifBlank { "Hidden" } ?: "Hidden"
+                val rawSsid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    sr.wifiSsid?.toString()?.trim('"')
                 } else {
-                    sr.SSID?.ifBlank { "Hidden" } ?: "Hidden"
+                    sr.SSID
+                }?.trim().orEmpty()
+
+                val isHidden = rawSsid.isBlank() || rawSsid == "<unknown ssid>"
+                val ssidDisplay = if (isHidden) {
+                    LocalizedText("Red oculta", "Hidden network")
+                } else {
+                    LocalizedText(rawSsid, rawSsid)
                 }
 
-                val bssid = sr.BSSID.orEmpty()
+                val bssid = sr.BSSID?.takeIf { it.isNotBlank() } ?: "--:--:--:--:--:--"
                 val matchesBssid = normalizedTargetBssid != null &&
                     bssid.equals(normalizedTargetBssid, ignoreCase = true)
-                val matchesSsidAndChannel = !connectedSsid.isNullOrBlank() &&
+                val matchesSsidAndChannel = !isHidden &&
+                    !connectedSsid.isNullOrBlank() &&
                     connectedSsid != "Desconocido" &&
                     connectedSsid != "Unknown" &&
-                    ssidName == connectedSsid &&
+                    rawSsid == connectedSsid &&
                     ch == currentChannel
+                val isConnected = matchesBssid || matchesSsidAndChannel
+                val clampedRssi = sr.level.coerceIn(-100, -20)
 
-                ChannelApSpectrumItem(
-                    ssid = ssidName,
+                if (band == "2.4 GHz" || band == "5 GHz") {
+                    spectrumItems += ChannelApSpectrumItem(
+                        ssid = if (isHidden) "Hidden" else rawSsid,
+                        bssid = bssid,
+                        channel = ch,
+                        frequencyMhz = sr.frequency,
+                        bandLabel = band,
+                        rssiDbm = clampedRssi.coerceIn(-100, -25),
+                        channelWidthMhz = mapChannelWidthMhz(sr.channelWidth),
+                        isConnectedNetwork = isConnected,
+                    )
+                }
+
+                nearbyRaw += com.example.model.NearbyWifiNetwork(
+                    ssidDisplay = ssidDisplay,
+                    isHiddenSsid = isHidden,
                     bssid = bssid,
+                    rssiDbm = sr.level,
+                    signalQuality = WifiMonitorDataSource.classifyRssi(sr.level),
+                    bandLabel = band,
                     channel = ch,
                     frequencyMhz = sr.frequency,
-                    bandLabel = band,
-                    rssiDbm = sr.level.coerceIn(-100, -25),
-                    channelWidthMhz = mapChannelWidthMhz(sr.channelWidth),
-                    isConnectedNetwork = matchesBssid || matchesSsidAndChannel,
+                    securityType = WifiMonitorDataSource.parseCapabilitiesSecurity(sr.capabilities),
+                    isConnected = isConnected,
+                    isStrongest = false,
                 )
             }
 
             return buildChannelStateFromItems(
                 spectrumItems = spectrumItems,
                 currentChannel = currentChannel,
+                nearbyNetworks = rankNearbyNetworks(nearbyRaw),
+                usedCachedScanResults = usedCachedResults,
+                lastScanTimeLabel = lastScanTimeLabel,
             )
+        }
+
+        fun rankNearbyNetworks(
+            networks: List<com.example.model.NearbyWifiNetwork>,
+        ): List<com.example.model.NearbyWifiNetwork> {
+            val sorted = networks.sortedWith(
+                compareByDescending<com.example.model.NearbyWifiNetwork> { it.rssiDbm }
+                    .thenByDescending { it.isConnected }
+                    .thenBy { it.ssidDisplay.es },
+            )
+            return sorted.mapIndexed { index, item ->
+                item.copy(isStrongest = index == 0)
+            }
         }
 
         fun buildChannelStateFromItems(
             spectrumItems: List<ChannelApSpectrumItem>,
             currentChannel: Int?,
+            nearbyNetworks: List<com.example.model.NearbyWifiNetwork> = emptyList(),
+            usedCachedScanResults: Boolean = false,
+            lastScanTimeLabel: String? = null,
         ): ChannelScanUiState {
             val entries24 = spectrumItems
                 .filter { it.bandLabel == "2.4 GHz" }
@@ -231,6 +297,9 @@ class WifiChannelAnalyzer(
                 channels24Ghz = finalItems24,
                 channels5Ghz = finalItems5.filter { it.directApCount > 0 || it.isCurrentChannel || it.isRecommended },
                 apSpectrumItems = spectrumItems,
+                nearbyNetworks = nearbyNetworks,
+                usedCachedScanResults = usedCachedScanResults,
+                lastScanTimeLabel = lastScanTimeLabel,
                 recommended24GhzChannel = rec24,
                 recommended5GhzChannel = rec5,
                 currentChannelCongested = isCongested,

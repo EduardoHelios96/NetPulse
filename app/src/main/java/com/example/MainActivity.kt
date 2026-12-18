@@ -1,8 +1,10 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -140,10 +142,14 @@ fun NetPulseAnalyzerApp(
     val stabilityState by viewModel.stabilityState.collectAsStateWithLifecycle()
     val tracerouteState by viewModel.tracerouteState.collectAsStateWithLifecycle()
     val dnsState by viewModel.dnsState.collectAsStateWithLifecycle()
+    val pathMtuState by viewModel.pathMtuState.collectAsStateWithLifecycle()
     val mitigationState by viewModel.mitigationState.collectAsStateWithLifecycle()
     val dnsLeakState by viewModel.dnsLeakState.collectAsStateWithLifecycle()
     val tlsAuditState by viewModel.tlsAuditState.collectAsStateWithLifecycle()
+    val captivePortalState by viewModel.captivePortalState.collectAsStateWithLifecycle()
     val trafficState by viewModel.trafficState.collectAsStateWithLifecycle()
+    val historicalTrafficState by viewModel.historicalTrafficState.collectAsStateWithLifecycle()
+    val firewallState by viewModel.firewallState.collectAsStateWithLifecycle()
     val speedState by viewModel.speedState.collectAsStateWithLifecycle()
     val aiState by viewModel.aiState.collectAsStateWithLifecycle()
 
@@ -164,6 +170,16 @@ fun NetPulseAnalyzerApp(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
         viewModel.onPermissionsOrLocationUpdated()
+    }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            viewModel.enableFirewallAfterPermission()
+        } else {
+            viewModel.onVpnPermissionDenied()
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -196,6 +212,19 @@ fun NetPulseAnalyzerApp(
             Uri.fromParts("package", context.packageName, null),
         )
         context.startActivity(intent)
+    }
+
+    val openUsageAccessSettings = {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                    data = Uri.fromParts("package", context.packageName, null)
+                },
+            )
+        }.onFailure {
+            context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+        }
+        Unit
     }
 
     CompositionLocalProvider(LocalAppStrings provides appStrings) {
@@ -352,6 +381,7 @@ fun NetPulseAnalyzerApp(
                             state = wifiState,
                             channelState = channelState,
                             onScanChannels = viewModel::scanWifiChannels,
+                            onDismissBandSwitchAlert = viewModel::dismissBandSwitchAlert,
                             onRequestPermissions = { permissionLauncher.launch(requiredPermissions) },
                             onOpenLocationSettings = openLocationSettings,
                             onOpenAppSettings = openAppSettings,
@@ -369,6 +399,7 @@ fun NetPulseAnalyzerApp(
                             stabilityState = stabilityState,
                             tracerouteState = tracerouteState,
                             dnsState = dnsState,
+                            pathMtuState = pathMtuState,
                             gatewayIp = wifiState.gatewayIp,
                             onSelectPreset = viewModel::selectStabilityPreset,
                             onCustomHostChange = viewModel::updateStabilityCustomHost,
@@ -384,11 +415,16 @@ fun NetPulseAnalyzerApp(
                             onCancelTraceroute = viewModel::cancelTraceroute,
                             onDnsDomainChange = viewModel::updateDnsBenchmarkDomain,
                             onRunDnsBenchmark = viewModel::runDnsBenchmark,
+                            onPathMtuTargetChange = viewModel::updatePathMtuTarget,
+                            onStartPathMtuTest = viewModel::startPathMtuTest,
+                            onCancelPathMtuTest = viewModel::cancelPathMtuTest,
                         )
                         NetPulseDestination.MITIGATION -> MitigationScreen(
                             state = mitigationState,
                             dnsLeakState = dnsLeakState,
                             tlsAuditState = tlsAuditState,
+                            captivePortalState = captivePortalState,
+                            firewallState = firewallState,
                             onToggleWifiLock = viewModel::toggleWifiLock,
                             onToggleKeepAlive = viewModel::toggleKeepAlive,
                             onRefreshLink = viewModel::refreshLinkAndSockets,
@@ -396,15 +432,36 @@ fun NetPulseAnalyzerApp(
                             onRunDnsLeakAudit = viewModel::runDnsLeakAudit,
                             onUpdateTlsHosts = viewModel::updateTlsHosts,
                             onRunTlsAudit = viewModel::runTlsIntegrityAudit,
+                            onRunCaptivePortalCheck = viewModel::runCaptivePortalCheck,
+                            onToggleFirewallMaster = { enable ->
+                                if (!enable) {
+                                    viewModel.disableFirewall()
+                                } else if (firewallState.blockedCount == 0) {
+                                    viewModel.notifyNeedBlockedAppForFirewall()
+                                } else {
+                                    val prepareIntent = VpnService.prepare(context)
+                                    if (prepareIntent != null) {
+                                        vpnPermissionLauncher.launch(prepareIntent)
+                                    } else {
+                                        viewModel.enableFirewallAfterPermission()
+                                    }
+                                }
+                            },
+                            onFirewallSearchChange = viewModel::updateFirewallSearch,
+                            onFirewallFilterChange = viewModel::selectFirewallFilter,
+                            onToggleFirewallAppBlocked = viewModel::toggleFirewallAppBlocked,
                         )
                         NetPulseDestination.SPEED -> SpeedTrafficScreen(
                             speedState = speedState,
                             trafficState = trafficState,
+                            historicalTrafficState = historicalTrafficState,
                             onStartSpeedTest = viewModel::startSpeedTest,
                             onCancelSpeedTest = viewModel::cancelSpeedTest,
                             onUpdateEndpoints = viewModel::updateSpeedEndpoints,
                             onResetEndpoints = viewModel::resetSpeedEndpointsToDefault,
                             onResetTrafficSession = viewModel::resetTrafficSession,
+                            onSelectHistoryRange = viewModel::selectTrafficHistoryRange,
+                            onOpenUsageAccessSettings = openUsageAccessSettings,
                         )
                     }
                 }

@@ -58,6 +58,21 @@ data class WifiEventLog(
     val severity: DiagnosticSeverity,
 )
 
+data class WifiBandTransitionEvent(
+    val id: String,
+    val timestampMs: Long,
+    val timestampLabel: String,
+    val previousBand: String,
+    val newBand: String,
+    val previousChannel: Int?,
+    val newChannel: Int?,
+    val previousBssid: String,
+    val newBssid: String,
+    val isBandSwitch: Boolean,
+    val isBssidSwitch: Boolean,
+    val detail: LocalizedText,
+)
+
 data class WifiTelemetryState(
     val isConnected: Boolean = false,
     val isWifiTransport: Boolean = false,
@@ -88,6 +103,8 @@ data class WifiTelemetryState(
     val disconnectsCount: Int = 0,
     val issues: List<WifiIssue> = emptyList(),
     val eventLog: List<WifiEventLog> = emptyList(),
+    val bandTransitions: List<WifiBandTransitionEvent> = emptyList(),
+    val activeBandSwitchAlert: WifiBandTransitionEvent? = null,
 )
 
 data class ChannelCongestionItem(
@@ -112,6 +129,29 @@ data class ChannelApSpectrumItem(
     val isConnectedNetwork: Boolean = false,
 )
 
+enum class NearbyWifiFilter(val labelEs: String, val labelEn: String) {
+    ALL("Todas", "All"),
+    BAND_24("2.4 GHz", "2.4 GHz"),
+    BAND_5("5 GHz", "5 GHz"),
+    ;
+
+    fun localized(isEnglish: Boolean): String = if (isEnglish) labelEn else labelEs
+}
+
+data class NearbyWifiNetwork(
+    val ssidDisplay: LocalizedText,
+    val isHiddenSsid: Boolean,
+    val bssid: String,
+    val rssiDbm: Int,
+    val signalQuality: SignalQuality,
+    val bandLabel: String,
+    val channel: Int?,
+    val frequencyMhz: Int,
+    val securityType: WifiSecurityType,
+    val isConnected: Boolean,
+    val isStrongest: Boolean = false,
+)
+
 data class ChannelScanUiState(
     val isScanning: Boolean = false,
     val hasScannedOnce: Boolean = false,
@@ -119,6 +159,9 @@ data class ChannelScanUiState(
     val channels24Ghz: List<ChannelCongestionItem> = emptyList(),
     val channels5Ghz: List<ChannelCongestionItem> = emptyList(),
     val apSpectrumItems: List<ChannelApSpectrumItem> = emptyList(),
+    val nearbyNetworks: List<NearbyWifiNetwork> = emptyList(),
+    val usedCachedScanResults: Boolean = false,
+    val lastScanTimeLabel: String? = null,
     val recommended24GhzChannel: Int? = null,
     val recommended5GhzChannel: Int? = null,
     val currentChannelCongested: Boolean = false,
@@ -487,3 +530,103 @@ data class TlsAuditUiState(
     val results: List<TlsHostResult> = emptyList(),
     val errorMessage: LocalizedText? = null,
 )
+
+enum class PathMtuCompatibility {
+    READY,
+    SUPPORTED,
+    DF_FLAG_UNSUPPORTED,
+    UNREACHABLE,
+}
+
+data class PathMtuProbeResult(
+    val payloadSizeBytes: Int,
+    val mtuBytes: Int,
+    val success: Boolean,
+    val latencyMs: Double?,
+    val fragmentedOrTooBig: Boolean = false,
+    val detail: LocalizedText,
+)
+
+data class PathMtuUiState(
+    val targetHostInput: String = "1.1.1.1",
+    val isRunning: Boolean = false,
+    val currentTestingPayload: Int? = null,
+    val discoveredMaxMtu: Int? = null,
+    val discoveredMaxPayload: Int? = null,
+    val standardLabel: LocalizedText? = null,
+    val compatibility: PathMtuCompatibility = PathMtuCompatibility.READY,
+    val probes: List<PathMtuProbeResult> = emptyList(),
+    val recommendation: LocalizedText? = null,
+    val errorMessage: LocalizedText? = null,
+)
+
+enum class CaptivePortalVerdict {
+    IDLE,
+    CLEAN_DIRECT,
+    CAPTIVE_PORTAL_DETECTED,
+    PROXY_ROUTED,
+    OFFLINE_OR_ERROR,
+}
+
+data class CaptivePortalUiState(
+    val isRunning: Boolean = false,
+    val proxyHostPort: String? = null,
+    val httpStatusCode: Int? = null,
+    val redirectLocation: String? = null,
+    val redirectDomain: String? = null,
+    val verdict: CaptivePortalVerdict = CaptivePortalVerdict.IDLE,
+    val diagnosticSummary: LocalizedText? = null,
+    val errorMessage: LocalizedText? = null,
+)
+
+enum class TrafficHistoryRange(val labelEs: String, val labelEn: String) {
+    TODAY("Hoy", "Today"),
+    LAST_7_DAYS("Últimos 7 días", "Last 7 days"),
+    ;
+
+    fun localized(isEnglish: Boolean): String = if (isEnglish) labelEn else labelEs
+}
+
+data class HistoricalTrafficUiState(
+    val hasUsagePermission: Boolean = false,
+    val selectedRange: TrafficHistoryRange = TrafficHistoryRange.TODAY,
+    val isLoading: Boolean = false,
+    val wifiRxBytes: Long = 0L,
+    val wifiTxBytes: Long = 0L,
+    val mobileRxBytes: Long = 0L,
+    val mobileTxBytes: Long = 0L,
+    val wifiTotalBytes: Long = 0L,
+    val mobileTotalBytes: Long = 0L,
+    val wifiPercent: Float = 0f,
+    val mobilePercent: Float = 0f,
+    val errorMessage: LocalizedText? = null,
+)
+
+enum class FirewallAppFilter(val labelEs: String, val labelEn: String) {
+    ALL("Todas", "All"),
+    BLOCKED("Bloqueadas", "Blocked"),
+    ALLOWED("Permitidas", "Allowed"),
+    ;
+
+    fun localized(isEnglish: Boolean): String = if (isEnglish) labelEn else labelEs
+}
+
+@Immutable
+data class FirewallAppEntry(
+    val packageName: String,
+    val appName: String,
+    val isBlocked: Boolean,
+)
+
+data class FirewallUiState(
+    val isEnabled: Boolean = false,
+    val isVpnActive: Boolean = false,
+    val isLoadingApps: Boolean = false,
+    val searchQuery: String = "",
+    val selectedFilter: FirewallAppFilter = FirewallAppFilter.ALL,
+    val apps: List<FirewallAppEntry> = emptyList(),
+    val blockedCount: Int = 0,
+    val statusMessage: LocalizedText? = null,
+)
+
+

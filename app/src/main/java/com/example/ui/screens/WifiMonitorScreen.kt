@@ -1,10 +1,17 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -14,29 +21,33 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material.icons.rounded.WifiOff
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -55,6 +66,8 @@ import com.example.i18n.AppLanguage
 import com.example.i18n.LocalAppStrings
 import com.example.model.ChannelScanUiState
 import com.example.model.DiagnosticSeverity
+import com.example.model.NearbyWifiFilter
+import com.example.model.NearbyWifiNetwork
 import com.example.model.WifiSecurityType
 import com.example.model.WifiTelemetryState
 import com.example.ui.components.CyberCard
@@ -69,11 +82,13 @@ import com.example.ui.components.severityColor
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalTelemetryColors
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WifiMonitorScreen(
     state: WifiTelemetryState,
     channelState: ChannelScanUiState,
     onScanChannels: () -> Unit,
+    onDismissBandSwitchAlert: () -> Unit,
     onRequestPermissions: () -> Unit,
     onOpenLocationSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
@@ -85,6 +100,7 @@ fun WifiMonitorScreen(
     var selectedBandIs24 by rememberSaveable(state.bandLabel) {
         mutableStateOf(state.bandLabel != "5 GHz")
     }
+    var nearbyFilter by rememberSaveable { mutableStateOf(NearbyWifiFilter.ALL) }
 
     LazyColumn(
         modifier = modifier
@@ -103,6 +119,70 @@ fun WifiMonitorScreen(
                     onOpenLocationSettings = onOpenLocationSettings,
                     onOpenAppSettings = onOpenAppSettings,
                 )
+
+                // Brief visual alert on active 2.4 <-> 5 GHz band jump or BSSID roam
+                AnimatedVisibility(visible = state.activeBandSwitchAlert != null) {
+                    state.activeBandSwitchAlert?.let { alert ->
+                        Column {
+                            CyberCard(
+                                modifier = Modifier.testTag("wifi_band_switch_alert_banner"),
+                                borderColor = telemetry.amber,
+                                containerColor = telemetry.amber.copy(alpha = 0.14f),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.Top,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.CompareArrows,
+                                            contentDescription = strings.bandSwitchAlertTitle,
+                                            tint = telemetry.amber,
+                                            modifier = Modifier.size(22.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column {
+                                            Text(
+                                                text = strings.bandSwitchAlertTitle,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = telemetry.amber,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Text(
+                                                text = "${alert.timestampLabel} · ${alert.detail.get(isEnglish)}",
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                            )
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Text(
+                                                text = strings.bandSwitchAlertSubtext,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = onDismissBandSwitchAlert,
+                                        modifier = Modifier.testTag("dismiss_band_alert_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = strings.closeCta,
+                                            tint = telemetry.amber,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
+                    }
+                }
 
                 // Hero Signal & SSID Card
                 CyberCard(
@@ -471,6 +551,222 @@ fun WifiMonitorScreen(
             }
         }
 
+        // Nearby Wi-Fi Networks Ranking (Ordered by RSSI)
+        item {
+            val filteredNetworks = when (nearbyFilter) {
+                NearbyWifiFilter.ALL -> channelState.nearbyNetworks
+                NearbyWifiFilter.BAND_24 -> channelState.nearbyNetworks.filter { it.bandLabel == "2.4 GHz" }
+                NearbyWifiFilter.BAND_5 -> channelState.nearbyNetworks.filter { it.bandLabel == "5 GHz" }
+            }
+
+            CyberCard(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .testTag("nearby_wifi_ranking_card"),
+            ) {
+                SectionHeader(
+                    title = strings.nearbyNetworksTitle,
+                    subtitle = channelState.lastScanTimeLabel?.let {
+                        "${strings.nearbyNetworksSubtitle} · $it"
+                    } ?: strings.nearbyNetworksSubtitle,
+                    icon = Icons.Rounded.Radar,
+                    trailing = {
+                        Button(
+                            onClick = onScanChannels,
+                            enabled = !channelState.isScanning,
+                            modifier = Modifier.testTag("scan_nearby_networks_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = telemetry.cyan),
+                        ) {
+                            if (channelState.isScanning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Text(
+                                    text = strings.scanNetworksCta,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    },
+                )
+
+                // Quick band filter: Todas | 2.4 GHz | 5 GHz
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("nearby_wifi_filter_row"),
+                ) {
+                    NearbyWifiFilter.entries.forEachIndexed { idx, filter ->
+                        SegmentedButton(
+                            selected = nearbyFilter == filter,
+                            onClick = { nearbyFilter = filter },
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = idx,
+                                count = NearbyWifiFilter.entries.size,
+                            ),
+                            modifier = Modifier.testTag("nearby_filter_${filter.name.lowercase()}"),
+                        ) {
+                            Text(filter.localized(isEnglish), maxLines = 1)
+                        }
+                    }
+                }
+
+                if (channelState.usedCachedScanResults) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = telemetry.amber.copy(alpha = 0.1f),
+                        border = BorderStroke(1.dp, telemetry.amber.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("wifi_cached_throttle_notice"),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = telemetry.amber,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = strings.cachedScanThrottleNotice,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = telemetry.amber,
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (filteredNetworks.isEmpty()) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.5f),
+                        border = BorderStroke(1.dp, telemetry.cardBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("nearby_wifi_empty_state"),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp, horizontal = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WifiOff,
+                                contentDescription = null,
+                                tint = telemetry.cyan.copy(alpha = 0.7f),
+                                modifier = Modifier.size(34.dp),
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = strings.nearbyEmptyTitle,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = strings.nearbyEmptyBody,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        filteredNetworks.take(30).forEachIndexed { index, network ->
+                            NearbyWifiNetworkRow(
+                                network = network,
+                                highlightStrongest = index == 0,
+                                strongestBadgeLabel = strings.strongestSignalBadge,
+                                connectedBadgeLabel = strings.connectedNetworkBadge,
+                                isEnglish = isEnglish,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Band & BSSID Switch Detector Mini History
+        item {
+            CyberCard(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .testTag("wifi_band_history_card"),
+            ) {
+                SectionHeader(
+                    title = strings.bandHistoryTitle,
+                    subtitle = strings.bandHistorySubtitle,
+                    icon = Icons.AutoMirrored.Rounded.CompareArrows,
+                    trailing = {
+                        StatusPill(
+                            label = state.bandTransitions.size.toString(),
+                            color = if (state.bandTransitions.isEmpty()) telemetry.textMuted else telemetry.amber,
+                        )
+                    },
+                )
+
+                if (state.bandTransitions.isEmpty()) {
+                    Text(
+                        text = strings.bandHistoryEmpty,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        state.bandTransitions.take(8).forEachIndexed { idx, event ->
+                            val tagColor = if (event.isBandSwitch) telemetry.amber else telemetry.cyan
+                            val tagLabel = if (event.isBandSwitch) strings.bandJumpTag else strings.bssidRoamTag
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = tagColor.copy(alpha = 0.08f),
+                                border = BorderStroke(1.dp, tagColor.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = event.timestampLabel,
+                                            fontFamily = JetBrainsMonoFontFamily,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = tagColor,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                        StatusPill(label = tagLabel, color = tagColor)
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = event.detail.get(isEnglish),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                            if (idx < minOf(state.bandTransitions.lastIndex, 7)) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Automatic Wi-Fi Problem Detector
         item {
             Column(modifier = Modifier.widthIn(max = 760.dp)) {
@@ -575,3 +871,135 @@ fun WifiMonitorScreen(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NearbyWifiNetworkRow(
+    network: NearbyWifiNetwork,
+    highlightStrongest: Boolean,
+    strongestBadgeLabel: String,
+    connectedBadgeLabel: String,
+    isEnglish: Boolean,
+) {
+    val telemetry = LocalTelemetryColors.current
+    val rssiFraction = ((network.rssiDbm - (-100)).toFloat() / 65f).coerceIn(0.06f, 1f)
+    val rssiColor = when {
+        network.rssiDbm >= -58 -> telemetry.emerald
+        network.rssiDbm >= -70 -> telemetry.cyan
+        network.rssiDbm >= -82 -> telemetry.amber
+        else -> telemetry.red
+    }
+    val borderColor = when {
+        network.isConnected -> telemetry.cyan.copy(alpha = 0.85f)
+        highlightStrongest -> telemetry.emerald.copy(alpha = 0.65f)
+        else -> telemetry.cardBorder
+    }
+    val containerColor = when {
+        network.isConnected -> telemetry.cyan.copy(alpha = 0.1f)
+        highlightStrongest -> telemetry.emerald.copy(alpha = 0.06f)
+        else -> MaterialTheme.colorScheme.background.copy(alpha = 0.55f)
+    }
+    val secColor = severityColor(network.securityType.severity)
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = containerColor,
+        border = BorderStroke(if (network.isConnected) 1.5.dp else 1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("nearby_wifi_row_${network.bssid}"),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = network.ssidDisplay.get(isEnglish),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (network.isHiddenSsid) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                        )
+                        if (network.isConnected) {
+                            StatusPill(label = connectedBadgeLabel, color = telemetry.cyan)
+                        }
+                        if (highlightStrongest) {
+                            StatusPill(label = strongestBadgeLabel, color = telemetry.emerald)
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = "${network.bandLabel} · Ch ${network.channel ?: "--"} · ${network.frequencyMhz} MHz",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = telemetry.cyan,
+                    )
+                    Text(
+                        text = "BSSID ${network.bssid}",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "${network.rssiDbm} dBm",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = rssiColor,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(72.dp)
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(telemetry.gridLine),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(rssiFraction)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(rssiColor),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = shortSecurityTag(network.securityType, isEnglish),
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = secColor,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun shortSecurityTag(type: WifiSecurityType, isEnglish: Boolean): String = when (type) {
+    WifiSecurityType.WPA3 -> "WPA3"
+    WifiSecurityType.WPA2 -> "WPA2"
+    WifiSecurityType.ENTERPRISE -> "WPA2/3 EAP"
+    WifiSecurityType.WPA -> "WPA1"
+    WifiSecurityType.WEP -> "WEP"
+    WifiSecurityType.OPEN -> if (isEnglish) "Open" else "Abierta"
+    WifiSecurityType.OWE -> "OWE"
+    WifiSecurityType.UNKNOWN -> "--"
+}
+

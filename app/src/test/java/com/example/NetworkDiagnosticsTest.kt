@@ -2,26 +2,37 @@ package com.example
 
 import com.example.data.ConnectionMitigationManager
 import com.example.data.DnsBenchmarkRepository
+import com.example.data.FirewallRepository
 import com.example.data.LanScannerRepository
 import com.example.data.NetworkAddressUtils
+import com.example.data.PathMtuRepository
 import com.example.data.ShieldSecurityRepository
 import com.example.data.SpeedTestRepository
 import com.example.data.StabilityReportFormatter
+import com.example.data.TrafficUsageHistoryRepository
 import com.example.data.WifiChannelAnalyzer
+import com.example.data.WifiMonitorDataSource
 import com.example.model.BufferbloatGrade
+import com.example.model.CaptivePortalVerdict
 import com.example.model.ChannelApSpectrumItem
 import com.example.model.ChannelScanUiState
 import com.example.model.DnsBenchmarkUiState
 import com.example.model.DnsLeakVerdict
 import com.example.model.DnsProviderResult
 import com.example.model.FaultScope
+import com.example.model.FirewallAppEntry
+import com.example.model.FirewallAppFilter
 import com.example.model.LocalizedText
 import com.example.model.MitigationUiState
+import com.example.model.NearbyWifiNetwork
+import com.example.model.PathMtuCompatibility
 import com.example.model.PeriodicDiagnosticAlert
 import com.example.model.PortFinding
 import com.example.model.PortRiskLevel
+import com.example.model.TrafficHistoryRange
 import com.example.model.ReportExportFormat
 import com.example.model.SampleStatus
+import com.example.model.SignalQuality
 import com.example.model.StabilityExportSample
 import com.example.model.StabilityUiState
 import com.example.model.TracerouteUiState
@@ -482,6 +493,198 @@ class NetworkDiagnosticsTest {
         assertEquals(
             "https://example.org",
             ShieldSecurityRepository.normalizeHttpsUrl("example.org", "https://1.1.1.1"),
+        )
+    }
+
+    @Test
+    fun nearbyWifiRanking_sortsByRssiDescendingMarksStrongestAndParsesSecurity() {
+        assertEquals(WifiSecurityType.WPA3, WifiMonitorDataSource.parseCapabilitiesSecurity("[WPA2-PSK-CCMP][WPA3-SAE-CCMP][ESS]"))
+        assertEquals(WifiSecurityType.WPA2, WifiMonitorDataSource.parseCapabilitiesSecurity("[WPA2-PSK-CCMP][ESS]"))
+        assertEquals(WifiSecurityType.WEP, WifiMonitorDataSource.parseCapabilitiesSecurity("[WEP][ESS]"))
+        assertEquals(WifiSecurityType.OPEN, WifiMonitorDataSource.parseCapabilitiesSecurity("[ESS]"))
+
+        val raw = listOf(
+            NearbyWifiNetwork(
+                ssidDisplay = LocalizedText("Guest_24", "Guest_24"),
+                isHiddenSsid = false,
+                bssid = "aa:bb:cc:dd:ee:01",
+                rssiDbm = -74,
+                signalQuality = SignalQuality.FAIR,
+                bandLabel = "2.4 GHz",
+                channel = 6,
+                frequencyMhz = 2437,
+                securityType = WifiSecurityType.WPA2,
+                isConnected = false,
+            ),
+            NearbyWifiNetwork(
+                ssidDisplay = LocalizedText("Home_5G", "Home_5G"),
+                isHiddenSsid = false,
+                bssid = "aa:bb:cc:dd:ee:02",
+                rssiDbm = -46,
+                signalQuality = SignalQuality.EXCELLENT,
+                bandLabel = "5 GHz",
+                channel = 36,
+                frequencyMhz = 5180,
+                securityType = WifiSecurityType.WPA3,
+                isConnected = true,
+            ),
+            NearbyWifiNetwork(
+                ssidDisplay = LocalizedText("Red oculta", "Hidden network"),
+                isHiddenSsid = true,
+                bssid = "aa:bb:cc:dd:ee:03",
+                rssiDbm = -61,
+                signalQuality = SignalQuality.GOOD,
+                bandLabel = "5 GHz",
+                channel = 149,
+                frequencyMhz = 5745,
+                securityType = WifiSecurityType.OPEN,
+                isConnected = false,
+            ),
+        )
+
+        val ranked = WifiChannelAnalyzer.rankNearbyNetworks(raw)
+        assertEquals(listOf(-46, -61, -74), ranked.map { it.rssiDbm })
+        assertTrue(ranked[0].isStrongest)
+        assertTrue(ranked[0].isConnected)
+        assertFalse(ranked[1].isStrongest)
+        assertFalse(ranked[2].isStrongest)
+    }
+
+    @Test
+    fun detectBandOrBssidTransition_logsBandJumpsAndRoamsWithTimestamp() {
+        val jump = WifiMonitorDataSource.detectBandOrBssidTransition(
+            timestampMs = 1_734_510_000_250L,
+            timestampLabel = "01:58:14.250",
+            previousBand = "2.4 GHz",
+            newBand = "5 GHz",
+            previousChannel = 6,
+            newChannel = 36,
+            previousBssid = "aa:bb:cc:11:22:33",
+            newBssid = "aa:bb:cc:11:22:34",
+            previousSsid = "MiFibra",
+            newSsid = "MiFibra",
+        )
+        assertNotNull(jump)
+        assertTrue(jump!!.isBandSwitch)
+        assertTrue(jump.isBssidSwitch)
+        assertEquals("01:58:14.250", jump.timestampLabel)
+        assertTrue(jump.detail.es.contains("2.4 GHz"))
+        assertTrue(jump.detail.en.contains("5 GHz"))
+
+        val stable = WifiMonitorDataSource.detectBandOrBssidTransition(
+            timestampMs = 1_734_510_001_000L,
+            timestampLabel = "01:58:15.000",
+            previousBand = "5 GHz",
+            newBand = "5 GHz",
+            previousChannel = 36,
+            newChannel = 36,
+            previousBssid = "aa:bb:cc:11:22:34",
+            newBssid = "aa:bb:cc:11:22:34",
+            previousSsid = "MiFibra",
+            newSsid = "MiFibra",
+        )
+        assertNull(stable)
+    }
+
+    @Test
+    fun pathMtuRepository_detectsUnsupportedDfFlagFragmentationAndClassifiesMtu() {
+        assertEquals(1500, PathMtuRepository.computeMtuBytes(1472))
+        assertEquals(1492, PathMtuRepository.computeMtuBytes(1464))
+
+        assertTrue(PathMtuRepository.isUnsupportedDfFlagOutput("ping: invalid option -- M", 2))
+        assertFalse(PathMtuRepository.isUnsupportedDfFlagOutput("64 bytes from 1.1.1.1: icmp_seq=1 ttl=57 time=12.4 ms", 0))
+        assertTrue(PathMtuRepository.isFragmentationFailureOutput("From 192.168.1.1 icmp_seq=1 Frag needed and DF set (mtu = 1492)"))
+
+        val rec1500 = PathMtuRepository.classifyMtuRecommendation(1500, PathMtuCompatibility.SUPPORTED, "1.1.1.1")
+        assertTrue(rec1500.es.contains("1500"))
+        assertTrue(rec1500.en.contains("1500"))
+
+        val rec1492 = PathMtuRepository.classifyMtuRecommendation(1492, PathMtuCompatibility.SUPPORTED, "1.1.1.1")
+        assertTrue(rec1492.es.contains("PPPoE"))
+        assertTrue(rec1492.en.contains("PPPoE"))
+
+        val rec1420 = PathMtuRepository.classifyMtuRecommendation(1428, PathMtuCompatibility.SUPPORTED, "1.1.1.1")
+        assertTrue(rec1420.es.contains("Fragmentación"))
+        assertTrue(rec1420.en.contains("Fragmentation"))
+    }
+
+    @Test
+    fun classifyCaptivePortal_identifiesClean204RedirectAndSystemProxy() {
+        val clean = ShieldSecurityRepository.classifyCaptivePortal(
+            proxyHostPort = null,
+            httpCode = 204,
+            locationHeader = null,
+            errorDetail = null,
+        )
+        assertEquals(CaptivePortalVerdict.CLEAN_DIRECT, clean.verdict)
+
+        val portal = ShieldSecurityRepository.classifyCaptivePortal(
+            proxyHostPort = null,
+            httpCode = 302,
+            locationHeader = "https://wifi-login.hotel-portal.com/auth?ap=1",
+            errorDetail = null,
+        )
+        assertEquals(CaptivePortalVerdict.CAPTIVE_PORTAL_DETECTED, portal.verdict)
+        assertEquals("wifi-login.hotel-portal.com", portal.redirectDomain)
+
+        val proxy = ShieldSecurityRepository.classifyCaptivePortal(
+            proxyHostPort = "192.168.1.50:8888",
+            httpCode = 204,
+            locationHeader = null,
+            errorDetail = null,
+        )
+        assertEquals(CaptivePortalVerdict.PROXY_ROUTED, proxy.verdict)
+        assertEquals("192.168.1.50:8888", proxy.proxyHostPort)
+    }
+
+    @Test
+    fun trafficUsageHistoryRepository_computesPercentagesAndTimeWindows() {
+        val stats = TrafficUsageHistoryRepository.buildComparisonStats(
+            hasUsagePermission = true,
+            range = TrafficHistoryRange.LAST_7_DAYS,
+            wifiRxBytes = 700L * 1024L * 1024L,
+            wifiTxBytes = 100L * 1024L * 1024L,
+            mobileRxBytes = 150L * 1024L * 1024L,
+            mobileTxBytes = 50L * 1024L * 1024L,
+        )
+        assertEquals(800L * 1024L * 1024L, stats.wifiTotalBytes)
+        assertEquals(200L * 1024L * 1024L, stats.mobileTotalBytes)
+        assertEquals(80f, stats.wifiPercent, 0.01f)
+        assertEquals(20f, stats.mobilePercent, 0.01f)
+
+        val now = 1_734_510_000_000L
+        val sevenDaysStart = TrafficUsageHistoryRepository.computeRangeStartMs(TrafficHistoryRange.LAST_7_DAYS, now)
+        assertEquals(7L * 24L * 3600L * 1000L, now - sevenDaysStart)
+
+        val todayStart = TrafficUsageHistoryRepository.computeRangeStartMs(TrafficHistoryRange.TODAY, now)
+        assertTrue(todayStart <= now)
+    }
+
+    @Test
+    fun firewallRepository_filtersAppsByQueryAndBlockState() {
+        val sampleApps = listOf(
+            FirewallAppEntry("com.android.chrome", "Chrome", isBlocked = false),
+            FirewallAppEntry("com.instagram.android", "Instagram", isBlocked = true),
+            FirewallAppEntry("com.whatsapp", "WhatsApp", isBlocked = false),
+            FirewallAppEntry("com.zhiliaoapp.musically", "TikTok", isBlocked = true),
+        )
+
+        assertEquals(4, FirewallRepository.filterApps(sampleApps, "", FirewallAppFilter.ALL).size)
+        assertEquals(
+            listOf("com.instagram.android", "com.zhiliaoapp.musically"),
+            FirewallRepository.filterApps(sampleApps, "", FirewallAppFilter.BLOCKED).map { it.packageName },
+        )
+        assertEquals(
+            listOf("com.android.chrome", "com.whatsapp"),
+            FirewallRepository.filterApps(sampleApps, "", FirewallAppFilter.ALLOWED).map { it.packageName },
+        )
+        assertEquals(
+            listOf("com.instagram.android"),
+            FirewallRepository.filterApps(sampleApps, "insta", FirewallAppFilter.BLOCKED).map { it.packageName },
+        )
+        assertEquals(
+            listOf("com.zhiliaoapp.musically"),
+            FirewallRepository.filterApps(sampleApps, "musically", FirewallAppFilter.ALL).map { it.packageName },
         )
     }
 }

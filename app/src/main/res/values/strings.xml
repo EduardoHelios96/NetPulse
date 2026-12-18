@@ -17,4 +17,12 @@
     <string name="notification_channel_live_desc">Silent persistent notification displaying real-time ping, jitter, and packet loss.</string>
     <string name="notification_channel_alert_name">Microcut Alerts</string>
     <string name="notification_channel_alert_desc">Discreet alerts when packet loss exceeds threshold or severe latency spikes occur.</string>
+    <string name="subtab_path_mtu">Path MTU</string>
+    <string name="captive_portal_card_title">Captive Portal &amp; Proxy</string>
+    <string name="usage_stats_permission_title">Usage Access permission required</string>
+    <string name="usage_stats_permission_body">Android requires Usage Access (PACKAGE_USAGE_STATS) to query comparative Wi-Fi vs Mobile Data history.</string>
+    <string name="usage_stats_grant_cta">Grant usage access</string>
+    <string name="fgs_firewall_special_use_subtype">User-controlled local VpnService blackhole firewall isolating only selected applications from internet access without root.</string>
+    <string name="notification_channel_firewall_name">Local Per-App Firewall</string>
+    <string name="notification_channel_firewall_desc">Silent persistent notification indicating active local firewall status and blocked apps count.</string>
 </resources>

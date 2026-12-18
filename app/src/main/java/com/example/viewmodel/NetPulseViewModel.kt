@@ -2,33 +2,45 @@ package com.example.viewmodel
 
 import android.app.Application
 import android.net.Uri
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AiDiagnosticUiState
 import com.example.data.ConnectionMitigationManager
 import com.example.data.DnsBenchmarkRepository
+import com.example.data.FirewallRepository
+import com.example.data.FirewallRuntimeBus
 import com.example.data.KnownDevicesRepository
 import com.example.data.LanScannerRepository
 import com.example.data.LocalizedSpeedException
 import com.example.data.NetPulseMonitorCoordinator
 import com.example.data.NetworkAddressUtils
 import com.example.data.NetworkAiAnalyzer
+import com.example.data.PathMtuRepository
 import com.example.data.ShieldSecurityRepository
 import com.example.data.SpeedTestRepository
 import com.example.data.StabilityReportFormatter
 import com.example.data.TracerouteEngine
 import com.example.data.TrafficMonitorDataSource
+import com.example.data.TrafficUsageHistoryRepository
 import com.example.data.WifiChannelAnalyzer
 import com.example.i18n.AppLanguage
+import com.example.model.CaptivePortalUiState
+import com.example.model.CaptivePortalVerdict
 import com.example.model.ChannelScanUiState
 import com.example.model.DnsBenchmarkUiState
 import com.example.model.DnsLeakUiState
 import com.example.model.DnsLeakVerdict
+import com.example.model.FirewallAppFilter
+import com.example.model.FirewallUiState
+import com.example.model.HistoricalTrafficUiState
 import com.example.model.LanDevice
 import com.example.model.LanScannerUiState
 import com.example.model.LocalizedText
 import com.example.model.MitigationUiState
+import com.example.model.PathMtuCompatibility
+import com.example.model.PathMtuUiState
 import com.example.model.PortScanUiState
 import com.example.model.ReportExportFormat
 import com.example.model.SpeedTestPhase
@@ -37,8 +49,10 @@ import com.example.model.StabilityTargetPreset
 import com.example.model.StabilityUiState
 import com.example.model.TlsAuditUiState
 import com.example.model.TracerouteUiState
+import com.example.model.TrafficHistoryRange
 import com.example.model.TrafficUiState
 import com.example.model.WifiTelemetryState
+import com.example.service.NetPulseFirewallService
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -67,6 +81,9 @@ class NetPulseViewModel(application: Application) : AndroidViewModel(application
     private val speedTestRepo = SpeedTestRepository()
     private val mitigationManager = ConnectionMitigationManager(application, viewModelScope)
     private val shieldSecurityRepo = ShieldSecurityRepository()
+    private val pathMtuRepo = PathMtuRepository()
+    private val trafficUsageHistoryRepo = TrafficUsageHistoryRepository()
+    private val firewallRepo = FirewallRepository(application)
     private val aiAnalyzer = NetworkAiAnalyzer()
 
     val language: StateFlow<AppLanguage> = NetPulseMonitorCoordinator.language
@@ -90,11 +107,30 @@ class NetPulseViewModel(application: Application) : AndroidViewModel(application
     private val _dnsState = MutableStateFlow(DnsBenchmarkUiState())
     val dnsState: StateFlow<DnsBenchmarkUiState> = _dnsState.asStateFlow()
 
+    private val _pathMtuState = MutableStateFlow(PathMtuUiState())
+    val pathMtuState: StateFlow<PathMtuUiState> = _pathMtuState.asStateFlow()
+
     private val _dnsLeakState = MutableStateFlow(DnsLeakUiState())
     val dnsLeakState: StateFlow<DnsLeakUiState> = _dnsLeakState.asStateFlow()
 
     private val _tlsAuditState = MutableStateFlow(TlsAuditUiState())
     val tlsAuditState: StateFlow<TlsAuditUiState> = _tlsAuditState.asStateFlow()
+
+    private val _captivePortalState = MutableStateFlow(CaptivePortalUiState())
+    val captivePortalState: StateFlow<CaptivePortalUiState> = _captivePortalState.asStateFlow()
+
+    private val _historicalTrafficState = MutableStateFlow(HistoricalTrafficUiState())
+    val historicalTrafficState: StateFlow<HistoricalTrafficUiState> = _historicalTrafficState.asStateFlow()
+
+    private val _firewallState = MutableStateFlow(
+        FirewallUiState(
+            isEnabled = firewallRepo.isFirewallEnabled() && FirewallRuntimeBus.isVpnActive.value,
+            isVpnActive = FirewallRuntimeBus.isVpnActive.value,
+            isLoadingApps = true,
+            blockedCount = firewallRepo.getBlockedPackages().size,
+        ),
+    )
+    val firewallState: StateFlow<FirewallUiState> = _firewallState.asStateFlow()
 
     private val _speedState = MutableStateFlow(SpeedTestUiState())
     val speedState: StateFlow<SpeedTestUiState> = _speedState.asStateFlow()
@@ -106,14 +142,21 @@ class NetPulseViewModel(application: Application) : AndroidViewModel(application
     private var portScanJob: Job? = null
     private var tracerouteJob: Job? = null
     private var dnsJob: Job? = null
+    private var pathMtuJob: Job? = null
     private var dnsLeakJob: Job? = null
     private var tlsAuditJob: Job? = null
+    private var captivePortalJob: Job? = null
+    private var historicalTrafficJob: Job? = null
+    private var firewallAppsJob: Job? = null
     private var speedTestJob: Job? = null
     private var aiJob: Job? = null
 
     init {
         trafficMonitor.start()
         refreshTroubleshootingWizard()
+        refreshHistoricalTrafficUsage()
+        refreshFirewallApps()
+        observeFirewallRuntime()
         if (wifiState.value.hasLocationPermission) {
             scanWifiChannels()
         }
@@ -149,6 +192,7 @@ class NetPulseViewModel(application: Application) : AndroidViewModel(application
         if (wifiState.value.hasLocationPermission && !_channelState.value.hasScannedOnce) {
             scanWifiChannels()
         }
+        refreshHistoricalTrafficUsage()
         refreshTroubleshootingWizard()
     }
 
@@ -165,6 +209,10 @@ class NetPulseViewModel(application: Application) : AndroidViewModel(application
             _channelState.value = result
             refreshTroubleshootingWizard()
         }
+    }
+
+    fun dismissBandSwitchAlert() {
+        wifiMonitor.dismissBandSwitchAlert()
     }
 
     fun startLanScan() {
@@ -477,17 +525,50 @@ class NetPulseViewModel(application: Application) : AndroidViewModel(application
                 }
                 refreshTroubleshootingWizard()
             }.onFailure { e ->
-                _dnsState.update {
-                    it.copy(
-                        isRunning = false,
-                        errorMessage = LocalizedText(
-                            es = e.localizedMessage ?: "Error al evaluar servidores DNS.",
-                            en = e.localizedMessage ?: "Failed to benchmark DNS resolvers.",
-                        ),
-                    )
+                    _dnsState.update {
+                        it.copy(
+                            isRunning = false,
+                            errorMessage = LocalizedText(
+                                es = e.localizedMessage ?: "Error al evaluar servidores DNS.",
+                                en = e.localizedMessage ?: "Failed to benchmark DNS resolvers.",
+                            ),
+                        )
+                    }
                 }
             }
         }
+
+    fun updatePathMtuTarget(target: String) {
+        _pathMtuState.update { it.copy(targetHostInput = target, errorMessage = null) }
+    }
+
+    fun startPathMtuTest() {
+        pathMtuJob?.cancel()
+        val target = _pathMtuState.value.targetHostInput
+        pathMtuJob = viewModelScope.launch {
+            pathMtuRepo.runPathMtuTest(target)
+                .catch { e ->
+                    _pathMtuState.update {
+                        it.copy(
+                            isRunning = false,
+                            compatibility = PathMtuCompatibility.UNREACHABLE,
+                            errorMessage = LocalizedText(
+                                es = e.localizedMessage ?: "Error al ejecutar prueba Path MTU.",
+                                en = e.localizedMessage ?: "Failed to run Path MTU test.",
+                            ),
+                        )
+                    }
+                }
+                .collect { state ->
+                    _pathMtuState.value = state
+                }
+        }
+    }
+
+    fun cancelPathMtuTest() {
+        pathMtuJob?.cancel()
+        pathMtuJob = null
+        _pathMtuState.update { it.copy(isRunning = false, currentTestingPayload = null) }
     }
 
     fun toggleWifiLock(enabled: Boolean) {
@@ -573,16 +654,203 @@ class NetPulseViewModel(application: Application) : AndroidViewModel(application
             }.onSuccess { auditResult ->
                 _tlsAuditState.value = auditResult
             }.onFailure { e ->
-                _tlsAuditState.update {
+                    _tlsAuditState.update {
+                        it.copy(
+                            isRunning = false,
+                            errorMessage = LocalizedText(
+                                es = e.localizedMessage ?: "Error al verificar certificados SSL/TLS.",
+                                en = e.localizedMessage ?: "Failed to verify SSL/TLS certificates.",
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+    fun runCaptivePortalCheck() {
+        captivePortalJob?.cancel()
+        _captivePortalState.update { it.copy(isRunning = true, errorMessage = null) }
+        captivePortalJob = viewModelScope.launch {
+            runCatching {
+                shieldSecurityRepo.runCaptivePortalAndProxyCheck(getApplication())
+            }.onSuccess { result ->
+                _captivePortalState.value = result
+            }.onFailure { e ->
+                _captivePortalState.update {
                     it.copy(
                         isRunning = false,
+                        verdict = CaptivePortalVerdict.OFFLINE_OR_ERROR,
                         errorMessage = LocalizedText(
-                            es = e.localizedMessage ?: "Error al verificar certificados SSL/TLS.",
-                            en = e.localizedMessage ?: "Failed to verify SSL/TLS certificates.",
+                            es = e.localizedMessage ?: "Error al comprobar portal cautivo o proxy.",
+                            en = e.localizedMessage ?: "Failed to check captive portal or proxy.",
                         ),
                     )
                 }
             }
+        }
+    }
+
+    fun selectTrafficHistoryRange(range: TrafficHistoryRange) {
+        _historicalTrafficState.update { it.copy(selectedRange = range) }
+        refreshHistoricalTrafficUsage()
+    }
+
+    fun refreshHistoricalTrafficUsage() {
+        historicalTrafficJob?.cancel()
+        val selectedRange = _historicalTrafficState.value.selectedRange
+        val hasPerm = trafficUsageHistoryRepo.hasUsageStatsPermission(getApplication())
+        if (!hasPerm) {
+            _historicalTrafficState.update {
+                it.copy(
+                    hasUsagePermission = false,
+                    isLoading = false,
+                    errorMessage = null,
+                )
+            }
+            return
+        }
+        _historicalTrafficState.update { it.copy(hasUsagePermission = true, isLoading = true, errorMessage = null) }
+        historicalTrafficJob = viewModelScope.launch {
+            val result = trafficUsageHistoryRepo.queryComparativeUsage(getApplication(), selectedRange)
+            _historicalTrafficState.value = result
+        }
+    }
+
+    private fun observeFirewallRuntime() {
+        viewModelScope.launch {
+            FirewallRuntimeBus.isVpnActive.collect { active ->
+                _firewallState.update {
+                    it.copy(
+                        isVpnActive = active,
+                        isEnabled = active || (firewallRepo.isFirewallEnabled() && active),
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            FirewallRuntimeBus.externalPauseNotice.collect { notice ->
+                if (notice != null) {
+                    _firewallState.update { it.copy(statusMessage = notice) }
+                }
+            }
+        }
+    }
+
+    fun refreshFirewallApps() {
+        firewallAppsJob?.cancel()
+        _firewallState.update { it.copy(isLoadingApps = true) }
+        firewallAppsJob = viewModelScope.launch {
+            val blocked = firewallRepo.getBlockedPackages()
+            val apps = firewallRepo.loadInstalledApps(blocked)
+            _firewallState.update {
+                it.copy(
+                    isLoadingApps = false,
+                    apps = apps,
+                    blockedCount = blocked.size,
+                )
+            }
+        }
+    }
+
+    fun updateFirewallSearch(query: String) {
+        _firewallState.update { it.copy(searchQuery = query) }
+    }
+
+    fun selectFirewallFilter(filter: FirewallAppFilter) {
+        _firewallState.update { it.copy(selectedFilter = filter) }
+    }
+
+    fun notifyNeedBlockedAppForFirewall() {
+        _firewallState.update {
+            it.copy(
+                isEnabled = false,
+                isVpnActive = false,
+                statusMessage = LocalizedText(
+                    es = "Bloquea al menos 1 app en la lista antes de activar el firewall.",
+                    en = "Block at least 1 app in the list before enabling the firewall.",
+                ),
+            )
+        }
+    }
+
+    fun onVpnPermissionDenied() {
+        firewallRepo.setFirewallEnabled(false)
+        _firewallState.update {
+            it.copy(
+                isEnabled = false,
+                isVpnActive = false,
+                statusMessage = LocalizedText(
+                    es = "Permiso VPN rechazado por el usuario. No se pudo activar el firewall.",
+                    en = "VPN permission was denied by the user. Firewall could not be enabled.",
+                ),
+            )
+        }
+    }
+
+    fun enableFirewallAfterPermission() {
+        val blocked = firewallRepo.getBlockedPackages()
+        if (blocked.isEmpty()) {
+            disableFirewall()
+            notifyNeedBlockedAppForFirewall()
+            return
+        }
+        FirewallRuntimeBus.setExternalPauseNotice(null)
+        firewallRepo.setFirewallEnabled(true)
+        _firewallState.update {
+            it.copy(
+                isEnabled = true,
+                statusMessage = null,
+            )
+        }
+        val app = getApplication<Application>()
+        ContextCompat.startForegroundService(app, NetPulseFirewallService.createStartOrRebuildIntent(app))
+    }
+
+    fun disableFirewall() {
+        firewallRepo.setFirewallEnabled(false)
+        FirewallRuntimeBus.setExternalPauseNotice(null)
+        _firewallState.update {
+            it.copy(
+                isEnabled = false,
+                isVpnActive = false,
+                statusMessage = null,
+            )
+        }
+        val app = getApplication<Application>()
+        if (FirewallRuntimeBus.isVpnActive.value) {
+            app.startService(NetPulseFirewallService.createStopIntent(app))
+        } else {
+            app.stopService(NetPulseFirewallService.createStopIntent(app))
+        }
+    }
+
+    fun toggleFirewallAppBlocked(packageName: String, blocked: Boolean) {
+        val updatedBlocked = firewallRepo.getBlockedPackages().toMutableSet()
+        if (blocked) {
+            updatedBlocked.add(packageName)
+        } else {
+            updatedBlocked.remove(packageName)
+        }
+        firewallRepo.setBlockedPackages(updatedBlocked)
+
+        _firewallState.update { current ->
+            val updatedApps = current.apps.map { entry ->
+                if (entry.packageName == packageName) entry.copy(isBlocked = blocked) else entry
+            }
+            current.copy(
+                apps = updatedApps,
+                blockedCount = updatedBlocked.size,
+                statusMessage = null,
+            )
+        }
+
+        val app = getApplication<Application>()
+        if (updatedBlocked.isEmpty()) {
+            if (firewallRepo.isFirewallEnabled() || FirewallRuntimeBus.isVpnActive.value) {
+                disableFirewall()
+            }
+        } else if (firewallRepo.isFirewallEnabled() || FirewallRuntimeBus.isVpnActive.value) {
+            ContextCompat.startForegroundService(app, NetPulseFirewallService.createStartOrRebuildIntent(app))
         }
     }
 
@@ -724,8 +992,12 @@ class NetPulseViewModel(application: Application) : AndroidViewModel(application
         portScanJob?.cancel()
         tracerouteJob?.cancel()
         dnsJob?.cancel()
+        pathMtuJob?.cancel()
         dnsLeakJob?.cancel()
         tlsAuditJob?.cancel()
+        captivePortalJob?.cancel()
+        historicalTrafficJob?.cancel()
+        firewallAppsJob?.cancel()
         speedTestJob?.cancel()
         aiJob?.cancel()
     }

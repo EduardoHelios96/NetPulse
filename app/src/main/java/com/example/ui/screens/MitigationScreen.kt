@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NetworkPing
 import androidx.compose.material.icons.rounded.Policy
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -50,13 +51,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.i18n.AppLanguage
 import com.example.i18n.LocalAppStrings
+import com.example.model.CaptivePortalUiState
+import com.example.model.CaptivePortalVerdict
 import com.example.model.DiagnosticSeverity
 import com.example.model.DnsLeakUiState
 import com.example.model.DnsLeakVerdict
+import com.example.model.FirewallAppFilter
+import com.example.model.FirewallUiState
 import com.example.model.MitigationUiState
 import com.example.model.TlsAuditUiState
 import com.example.model.TlsTrustStatus
 import com.example.ui.components.CyberCard
+import com.example.ui.components.LocalFirewallCard
 import com.example.ui.components.SectionHeader
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TransparentScopeNotice
@@ -70,6 +76,8 @@ fun MitigationScreen(
     state: MitigationUiState,
     dnsLeakState: DnsLeakUiState,
     tlsAuditState: TlsAuditUiState,
+    captivePortalState: CaptivePortalUiState,
+    firewallState: FirewallUiState,
     onToggleWifiLock: (Boolean) -> Unit,
     onToggleKeepAlive: (Boolean) -> Unit,
     onRefreshLink: () -> Unit,
@@ -77,6 +85,11 @@ fun MitigationScreen(
     onRunDnsLeakAudit: () -> Unit,
     onUpdateTlsHosts: (String, String) -> Unit,
     onRunTlsAudit: () -> Unit,
+    onRunCaptivePortalCheck: () -> Unit,
+    onToggleFirewallMaster: (Boolean) -> Unit,
+    onFirewallSearchChange: (String) -> Unit,
+    onFirewallFilterChange: (FirewallAppFilter) -> Unit,
+    onToggleFirewallAppBlocked: (String, Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val telemetry = LocalTelemetryColors.current
@@ -656,6 +669,158 @@ fun MitigationScreen(
                     }
                 }
             }
+        }
+
+        // Captive Portal & Proxy/MITM Scanner Card
+        item {
+            val portalColor = when (captivePortalState.verdict) {
+                CaptivePortalVerdict.CLEAN_DIRECT -> telemetry.emerald
+                CaptivePortalVerdict.CAPTIVE_PORTAL_DETECTED -> telemetry.amber
+                CaptivePortalVerdict.PROXY_ROUTED -> telemetry.red
+                CaptivePortalVerdict.OFFLINE_OR_ERROR -> telemetry.red
+                CaptivePortalVerdict.IDLE -> telemetry.textMuted
+            }
+            val portalBadge = when (captivePortalState.verdict) {
+                CaptivePortalVerdict.CLEAN_DIRECT -> if (isEnglish) "DIRECT 204" else "DIRECTO 204"
+                CaptivePortalVerdict.CAPTIVE_PORTAL_DETECTED -> if (isEnglish) "CAPTIVE PORTAL" else "PORTAL CAUTIVO"
+                CaptivePortalVerdict.PROXY_ROUTED -> if (isEnglish) "PROXY ACTIVE" else "PROXY ACTIVO"
+                CaptivePortalVerdict.OFFLINE_OR_ERROR -> if (isEnglish) "OFFLINE" else "SIN RESPUESTA"
+                CaptivePortalVerdict.IDLE -> if (isEnglish) "READY" else "LISTO"
+            }
+
+            CyberCard(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .testTag("shield_captive_portal_card"),
+                borderColor = if (captivePortalState.verdict == CaptivePortalVerdict.IDLE) {
+                    telemetry.cardBorder
+                } else {
+                    portalColor.copy(alpha = 0.55f)
+                },
+            ) {
+                SectionHeader(
+                    title = strings.captivePortalCardTitle,
+                    subtitle = strings.captivePortalCardSubtitle,
+                    icon = Icons.Rounded.Public,
+                    trailing = {
+                        StatusPill(label = portalBadge, color = portalColor)
+                    },
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.systemProxyLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = captivePortalState.proxyHostPort ?: strings.noProxyConfiguredText,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (captivePortalState.proxyHostPort != null) telemetry.amber else telemetry.emerald,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.httpProbeCodeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val codeDisplay = captivePortalState.httpStatusCode?.let { "HTTP $it" } ?: "--"
+                        Text(
+                            text = codeDisplay,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = when (captivePortalState.httpStatusCode) {
+                                204 -> telemetry.emerald
+                                null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> telemetry.amber
+                            },
+                        )
+                    }
+                }
+
+                captivePortalState.redirectLocation?.let { loc ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "${strings.redirectTargetLabel}: ${captivePortalState.redirectDomain ?: loc}",
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = telemetry.amber,
+                    )
+                    if (captivePortalState.redirectDomain != null && loc != captivePortalState.redirectDomain) {
+                        Text(
+                            text = loc,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                captivePortalState.diagnosticSummary?.takeIf { it.es.isNotBlank() }?.let { summary ->
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = portalColor.copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, portalColor.copy(alpha = 0.35f)),
+                    ) {
+                        Text(
+                            text = summary.get(isEnglish),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onRunCaptivePortalCheck,
+                    enabled = !captivePortalState.isRunning,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("shield_run_captive_portal_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = telemetry.cyan),
+                ) {
+                    if (captivePortalState.isRunning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Public,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = strings.runCaptivePortalCta,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Local Per-App Firewall (No Root VpnService)
+        item {
+            LocalFirewallCard(
+                state = firewallState,
+                onToggleMaster = onToggleFirewallMaster,
+                onSearchChange = onFirewallSearchChange,
+                onSelectFilter = onFirewallFilterChange,
+                onToggleAppBlocked = onToggleFirewallAppBlocked,
+                modifier = Modifier.widthIn(max = 760.dp),
+            )
         }
 
         // Interactive Troubleshooting Wizard Section
