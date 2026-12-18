@@ -14,9 +14,11 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.example.model.DiagnosticSeverity
+import com.example.model.LocalizedText
 import com.example.model.SignalQuality
 import com.example.model.WifiEventLog
 import com.example.model.WifiIssue
+import com.example.model.WifiSecurityType
 import com.example.model.WifiTelemetryState
 import java.net.Inet4Address
 import java.text.SimpleDateFormat
@@ -267,18 +269,19 @@ class WifiMonitorDataSource(
         }
 
         val rawSsid = effectiveWifiInfo?.ssid?.trim('"')
-        val cleanSsid = when {
+        val ssidDisplay = when {
             rawSsid.isNullOrBlank() || rawSsid == "<unknown ssid>" -> {
                 if (!_state.value.hasLocationPermission) {
-                    "Permiso requerido"
+                    LocalizedText("Permiso requerido", "Permission required")
                 } else if (!isLocationServiceEnabled()) {
-                    "Ubicación desactivada"
+                    LocalizedText("Ubicación desactivada", "Location disabled")
                 } else {
-                    "Red Wi-Fi oculta / desconocida"
+                    LocalizedText("Red Wi-Fi oculta / desconocida", "Hidden / unknown Wi-Fi")
                 }
             }
-            else -> rawSsid
+            else -> LocalizedText(rawSsid, rawSsid)
         }
+        val cleanSsid = ssidDisplay.es
 
         val cleanBssid = effectiveWifiInfo?.bssid?.takeIf {
             it.isNotBlank() && it != "02:00:00:00:00:00"
@@ -295,19 +298,48 @@ class WifiMonitorDataSource(
 
         val effectiveProps = linkProperties ?: lastLinkProperties
         val ipv4LinkAddress = effectiveProps?.linkAddresses
-            ?.firstOrNull { it.address is Inet4Address }
-        val localIp = ipv4LinkAddress?.address?.hostAddress ?: getLegacyLocalIp()
+            ?.firstOrNull { it.address is Inet4Address && NetworkAddressUtils.isValidUsableIpv4(it.address.hostAddress) }
+        val localIp = ipv4LinkAddress?.address?.hostAddress
+            ?: getLegacyLocalIp().takeIf { NetworkAddressUtils.isValidUsableIpv4(it) }
+            ?: NetworkAddressUtils.findActiveDeviceIpv4()
+            ?: NetworkAddressUtils.UNKNOWN_IP_PLACEHOLDER
         val prefixLength = ipv4LinkAddress?.prefixLength ?: 24
-        val gatewayIp = effectiveProps?.routes
-            ?.firstOrNull { it.gateway is Inet4Address }
-            ?.gateway
-            ?.hostAddress
-            ?: getLegacyGatewayIp()
+
         val dnsServers = effectiveProps?.dnsServers
             ?.mapNotNull { it.hostAddress }
+            ?.filter { NetworkAddressUtils.isValidUsableIpv4(it) || it.contains(':') }
             ?.distinct()
             .orEmpty()
             .ifEmpty { getLegacyDnsServers() }
+
+        val privateDnsActive = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            effectiveProps?.isPrivateDnsActive == true
+        } else {
+            false
+        }
+        val privateDnsHost = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            effectiveProps?.privateDnsServerName?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+        val routeGateways = buildList {
+            effectiveProps?.routes
+                ?.filter { it.isDefaultRoute }
+                ?.mapNotNull { (it.gateway as? Inet4Address)?.hostAddress }
+                ?.let { addAll(it) }
+            effectiveProps?.routes
+                ?.mapNotNull { (it.gateway as? Inet4Address)?.hostAddress }
+                ?.let { addAll(it) }
+            add(getLegacyGatewayIp())
+        }
+
+        val gatewayResolution = NetworkAddressUtils.resolveEffectiveGateway(
+            routeGateways = routeGateways,
+            dnsServers = dnsServers,
+            localIp = localIp,
+        )
+        val gatewayIp = gatewayResolution.gatewayIp
 
         val channel = frequencyToChannel(freqMhz)
         val band = frequencyToBandLabel(freqMhz)
@@ -325,31 +357,40 @@ class WifiMonitorDataSource(
                 WifiEventLog(
                     timestampMs = nowMs,
                     timestampLabel = nowLabel,
-                    message = "Conectado a $cleanSsid ($localIp)",
+                    message = LocalizedText(
+                        es = "Conectado a ${ssidDisplay.es} ($localIp)",
+                        en = "Connected to ${ssidDisplay.en} ($localIp)",
+                    ),
                     severity = DiagnosticSeverity.OK,
                 ),
             )
         } else {
-            if (lastKnownIp != null && localIp != "---.---.---.---" && lastKnownIp != localIp) {
+            if (lastKnownIp != null && NetworkAddressUtils.isValidUsableIpv4(localIp) && lastKnownIp != localIp) {
                 dhcpRenewals++
                 logs.add(
                     0,
                     WifiEventLog(
                         timestampMs = nowMs,
                         timestampLabel = nowLabel,
-                        message = "Renovación DHCP: IP cambió de $lastKnownIp a $localIp",
+                        message = LocalizedText(
+                            es = "Renovación DHCP: IP cambió de $lastKnownIp a $localIp",
+                            en = "DHCP renewal: IP changed from $lastKnownIp to $localIp",
+                        ),
                         severity = DiagnosticSeverity.WARNING,
                     ),
                 )
             }
-            if (lastKnownGateway != null && gatewayIp != "---.---.---.---" && lastKnownGateway != gatewayIp) {
+            if (lastKnownGateway != null && NetworkAddressUtils.isValidUsableIpv4(gatewayIp) && lastKnownGateway != gatewayIp) {
                 dhcpRenewals++
                 logs.add(
                     0,
                     WifiEventLog(
                         timestampMs = nowMs,
                         timestampLabel = nowLabel,
-                        message = "Cambio de Gateway: $lastKnownGateway → $gatewayIp",
+                        message = LocalizedText(
+                            es = "Cambio de Gateway: $lastKnownGateway → $gatewayIp",
+                            en = "Gateway changed: $lastKnownGateway → $gatewayIp",
+                        ),
                         severity = DiagnosticSeverity.WARNING,
                     ),
                 )
@@ -364,7 +405,10 @@ class WifiMonitorDataSource(
                     WifiEventLog(
                         timestampMs = nowMs,
                         timestampLabel = nowLabel,
-                        message = "Roaming BSSID detectado: $lastKnownBssid → $cleanBssid",
+                        message = LocalizedText(
+                            es = "Roaming BSSID detectado: $lastKnownBssid → $cleanBssid",
+                            en = "BSSID roaming detected: $lastKnownBssid → $cleanBssid",
+                        ),
                         severity = DiagnosticSeverity.INFO,
                     ),
                 )
@@ -372,8 +416,8 @@ class WifiMonitorDataSource(
         }
 
         wasWifiConnected = true
-        if (localIp != "---.---.---.---") lastKnownIp = localIp
-        if (gatewayIp != "---.---.---.---") lastKnownGateway = gatewayIp
+        if (NetworkAddressUtils.isValidUsableIpv4(localIp)) lastKnownIp = localIp
+        if (NetworkAddressUtils.isValidUsableIpv4(gatewayIp)) lastKnownGateway = gatewayIp
         if (cleanBssid != "--:--:--:--:--:--") lastKnownBssid = cleanBssid
         lastKnownSsid = cleanSsid
 
@@ -382,6 +426,9 @@ class WifiMonitorDataSource(
         } else {
             _state.value.rssiHistory
         }
+
+        val securityType = resolveWifiSecurityType(effectiveWifiInfo, cleanBssid, cleanSsid)
+        val securityNote = securityAuditNoteFor(securityType)
 
         val issues = buildDiagnostics(
             isConnected = true,
@@ -392,6 +439,7 @@ class WifiMonitorDataSource(
             linkSpeedMbps = linkSpeed,
             dhcpRenewals = dhcpRenewals,
             disconnects = _state.value.disconnectsCount,
+            securityType = securityType,
         )
 
         _state.update {
@@ -401,11 +449,15 @@ class WifiMonitorDataSource(
                 hasLocationPermission = it.hasLocationPermission,
                 isLocationServiceEnabled = isLocationServiceEnabled(),
                 ssid = cleanSsid,
+                ssidDisplay = ssidDisplay,
                 bssid = cleanBssid,
                 localIp = localIp,
                 subnetPrefixLength = prefixLength,
                 gatewayIp = gatewayIp,
+                isGatewayEstimated = gatewayResolution.isEstimated,
                 dnsServers = dnsServers,
+                isPrivateDnsActive = privateDnsActive,
+                privateDnsServerName = privateDnsHost,
                 linkSpeedMbps = linkSpeed,
                 rxLinkSpeedMbps = rxSpeed,
                 txLinkSpeedMbps = txSpeed,
@@ -414,6 +466,8 @@ class WifiMonitorDataSource(
                 channelNumber = channel,
                 rssiDbm = liveRssi,
                 signalQuality = quality,
+                securityType = securityType,
+                securityAuditNote = securityNote,
                 rssiHistory = updatedHistory,
                 dhcpRenewalsCount = dhcpRenewals,
                 issues = issues,
@@ -437,7 +491,10 @@ class WifiMonitorDataSource(
                     WifiEventLog(
                         timestampMs = nowMs,
                         timestampLabel = nowLabel,
-                        message = "Pérdida de enlace Wi-Fi detectada",
+                        message = LocalizedText(
+                            es = "Pérdida de enlace Wi-Fi detectada",
+                            en = "Wi-Fi link drop detected",
+                        ),
                         severity = DiagnosticSeverity.CRITICAL,
                     ),
                 ) + current.eventLog).take(30)
@@ -474,14 +531,18 @@ class WifiMonitorDataSource(
         linkSpeedMbps: Int,
         dhcpRenewals: Int,
         disconnects: Int,
+        securityType: WifiSecurityType = WifiSecurityType.UNKNOWN,
     ): List<WifiIssue> {
         val nowLabel = timeFormat.format(Date())
         if (!isConnected) {
             return listOf(
                 WifiIssue(
                     id = "disconnected",
-                    title = "Sin enlace Wi-Fi activo",
-                    detail = "Conéctate a una red Wi-Fi para inspeccionar canal, RSSI, puerta de enlace y estabilidad.",
+                    title = LocalizedText("Sin enlace Wi-Fi activo", "No active Wi-Fi link"),
+                    detail = LocalizedText(
+                        es = "Conéctate a una red Wi-Fi para inspeccionar canal, RSSI, puerta de enlace y estabilidad.",
+                        en = "Connect to a Wi-Fi network to inspect channel, RSSI, gateway, and stability.",
+                    ),
                     severity = DiagnosticSeverity.CRITICAL,
                     timestampLabel = nowLabel,
                 ),
@@ -493,16 +554,22 @@ class WifiMonitorDataSource(
         if (rssiDbm in -125..-82) {
             issues += WifiIssue(
                 id = "rssi_critical",
-                title = "Señal crítica ($rssiDbm dBm)",
-                detail = "Alta probabilidad de pérdida de paquetes y microcortes. Acércate al router o usa un repetidor.",
+                title = LocalizedText("Señal crítica ($rssiDbm dBm)", "Critical signal ($rssiDbm dBm)"),
+                detail = LocalizedText(
+                    es = "Alta probabilidad de pérdida de paquetes y microcortes. Acércate al router o usa un repetidor.",
+                    en = "High risk of packet loss and microcuts. Move closer to the router or use an access point.",
+                ),
                 severity = DiagnosticSeverity.CRITICAL,
                 timestampLabel = nowLabel,
             )
         } else if (rssiDbm in -81..-73) {
             issues += WifiIssue(
                 id = "rssi_weak",
-                title = "Señal débil ($rssiDbm dBm)",
-                detail = "La atenuación puede reducir el ancho de banda y elevar la latencia bajo carga.",
+                title = LocalizedText("Señal débil ($rssiDbm dBm)", "Weak signal ($rssiDbm dBm)"),
+                detail = LocalizedText(
+                    es = "La atenuación puede reducir el ancho de banda y elevar la latencia bajo carga.",
+                    en = "Signal attenuation can reduce throughput and increase latency under load.",
+                ),
                 severity = DiagnosticSeverity.WARNING,
                 timestampLabel = nowLabel,
             )
@@ -516,8 +583,14 @@ class WifiMonitorDataSource(
             if (delta >= 12) {
                 issues += WifiIssue(
                     id = "rssi_drop",
-                    title = "Variación brusca de señal (Δ $delta dB)",
-                    detail = "Se detectaron oscilaciones rápidas de RSSI ($minRssi a $maxRssi dBm), señal típica de interferencia o roaming inestable.",
+                    title = LocalizedText(
+                        es = "Variación brusca de señal (Δ $delta dB)",
+                        en = "Sudden signal fluctuation (Δ $delta dB)",
+                    ),
+                    detail = LocalizedText(
+                        es = "Se detectaron oscilaciones rápidas de RSSI ($minRssi a $maxRssi dBm), señal típica de interferencia o roaming inestable.",
+                        en = "Rapid RSSI swings detected ($minRssi to $maxRssi dBm), typical of interference or unstable roaming.",
+                    ),
                     severity = DiagnosticSeverity.WARNING,
                     timestampLabel = nowLabel,
                 )
@@ -528,16 +601,25 @@ class WifiMonitorDataSource(
             if (channelNumber != null && channelNumber !in listOf(1, 6, 11)) {
                 issues += WifiIssue(
                     id = "channel_overlap",
-                    title = "Canal 2.4 GHz solapado (Ch $channelNumber)",
-                    detail = "El canal $channelNumber sufre interferencia de canales adyacentes. Configura el router en canal 1, 6 u 11 o cambia a 5 GHz.",
+                    title = LocalizedText(
+                        es = "Canal 2.4 GHz solapado (Ch $channelNumber)",
+                        en = "Overlapping 2.4 GHz channel (Ch $channelNumber)",
+                    ),
+                    detail = LocalizedText(
+                        es = "El canal $channelNumber sufre interferencia de canales adyacentes. Configura el router en canal 1, 6 u 11 o cambia a 5 GHz.",
+                        en = "Channel $channelNumber suffers adjacent-channel interference. Set router to channel 1, 6, or 11, or switch to 5 GHz.",
+                    ),
                     severity = DiagnosticSeverity.WARNING,
                     timestampLabel = nowLabel,
                 )
             } else {
                 issues += WifiIssue(
                     id = "band_24",
-                    title = "Conectado en banda 2.4 GHz",
-                    detail = "Mayor alcance pero banda congestionada. Si experimentas microcortes, prioriza SSID en 5 GHz o 6 GHz.",
+                    title = LocalizedText("Conectado en banda 2.4 GHz", "Connected on 2.4 GHz band"),
+                    detail = LocalizedText(
+                        es = "Mayor alcance pero banda congestionada. Si experimentas microcortes, prioriza SSID en 5 GHz o 6 GHz.",
+                        en = "Wider range but crowded spectrum. If microcuts persist, prefer a 5 GHz or 6 GHz SSID.",
+                    ),
                     severity = DiagnosticSeverity.INFO,
                     timestampLabel = nowLabel,
                 )
@@ -547,8 +629,14 @@ class WifiMonitorDataSource(
         if (linkSpeedMbps in 1..54) {
             issues += WifiIssue(
                 id = "low_link_speed",
-                title = "Velocidad de enlace baja ($linkSpeedMbps Mbps)",
-                detail = "La modulación PHY actual limita el rendimiento real y puede saturarse ante picos de tráfico.",
+                title = LocalizedText(
+                    es = "Velocidad de enlace baja ($linkSpeedMbps Mbps)",
+                    en = "Low PHY link speed ($linkSpeedMbps Mbps)",
+                ),
+                detail = LocalizedText(
+                    es = "La modulación PHY actual limita el rendimiento real y puede saturarse ante picos de tráfico.",
+                    en = "Current PHY modulation limits real throughput and may saturate under traffic bursts.",
+                ),
                 severity = DiagnosticSeverity.WARNING,
                 timestampLabel = nowLabel,
             )
@@ -557,8 +645,14 @@ class WifiMonitorDataSource(
         if (dhcpRenewals > 0) {
             issues += WifiIssue(
                 id = "dhcp_events",
-                title = "Renovaciones DHCP detectadas ($dhcpRenewals)",
-                detail = "Se detectaron cambios de IP/Gateway durante la sesión, posible causa de cortes breves periódicos.",
+                title = LocalizedText(
+                    es = "Renovaciones DHCP detectadas ($dhcpRenewals)",
+                    en = "DHCP renewals detected ($dhcpRenewals)",
+                ),
+                detail = LocalizedText(
+                    es = "Se detectaron cambios de IP/Gateway durante la sesión, posible causa de cortes breves periódicos.",
+                    en = "IP/Gateway changes occurred during the session, a potential cause of periodic brief drops.",
+                ),
                 severity = DiagnosticSeverity.WARNING,
                 timestampLabel = nowLabel,
             )
@@ -567,9 +661,42 @@ class WifiMonitorDataSource(
         if (disconnects > 0) {
             issues += WifiIssue(
                 id = "disconnects",
-                title = "Desconexiones registradas ($disconnects)",
-                detail = "El enlace Wi-Fi se cayó $disconnects ${if (disconnects == 1) "vez" else "veces"} durante el monitoreo.",
+                title = LocalizedText(
+                    es = "Desconexiones registradas ($disconnects)",
+                    en = "Disconnects recorded ($disconnects)",
+                ),
+                detail = LocalizedText(
+                    es = "El enlace Wi-Fi se cayó $disconnects ${if (disconnects == 1) "vez" else "veces"} durante el monitoreo.",
+                    en = "The Wi-Fi link dropped $disconnects ${if (disconnects == 1) "time" else "times"} during monitoring.",
+                ),
                 severity = DiagnosticSeverity.CRITICAL,
+                timestampLabel = nowLabel,
+            )
+        }
+
+        if (securityType == WifiSecurityType.OPEN || securityType == WifiSecurityType.WEP) {
+            issues += WifiIssue(
+                id = "insecure_encryption",
+                title = LocalizedText(
+                    es = "Cifrado Wi-Fi inseguro (${securityType.labelEs})",
+                    en = "Insecure Wi-Fi encryption (${securityType.labelEn})",
+                ),
+                detail = LocalizedText(
+                    es = "El tráfico en esta red puede ser interceptado. Evita banca o contraseñas sin VPN y migra el router a WPA2/WPA3.",
+                    en = "Traffic on this network can be intercepted. Avoid sensitive logins without a VPN and upgrade router security to WPA2/WPA3.",
+                ),
+                severity = DiagnosticSeverity.CRITICAL,
+                timestampLabel = nowLabel,
+            )
+        } else if (securityType == WifiSecurityType.WPA) {
+            issues += WifiIssue(
+                id = "legacy_wpa1",
+                title = LocalizedText("Cifrado WPA1/TKIP obsoleto", "Deprecated WPA1/TKIP encryption"),
+                detail = LocalizedText(
+                    es = "WPA1 reduce el rendimiento Wi-Fi y tiene vulnerabilidades conocidas. Actualiza el router a WPA2-AES o WPA3.",
+                    en = "WPA1 throttles Wi-Fi speed and has known weaknesses. Upgrade router settings to WPA2-AES or WPA3.",
+                ),
+                severity = DiagnosticSeverity.WARNING,
                 timestampLabel = nowLabel,
             )
         }
@@ -577,14 +704,97 @@ class WifiMonitorDataSource(
         if (issues.isEmpty()) {
             issues += WifiIssue(
                 id = "all_good",
-                title = "Enlace Wi-Fi saludable",
-                detail = "Potencia de señal estable, canal óptimo y sin renovaciones DHCP o caídas registradas.",
+                title = LocalizedText("Enlace Wi-Fi saludable", "Healthy Wi-Fi link"),
+                detail = LocalizedText(
+                    es = "Potencia de señal estable, canal óptimo y sin renovaciones DHCP o caídas registradas.",
+                    en = "Stable signal strength, clean channel conditions, and no DHCP renewals or drops logged.",
+                ),
                 severity = DiagnosticSeverity.OK,
                 timestampLabel = nowLabel,
             )
         }
 
         return issues
+    }
+
+    private fun resolveWifiSecurityType(
+        wifiInfo: WifiInfo?,
+        bssid: String,
+        ssid: String,
+    ): WifiSecurityType {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && wifiInfo != null) {
+            val sec = wifiInfo.currentSecurityType
+            val mapped = when (sec) {
+                WifiInfo.SECURITY_TYPE_SAE -> WifiSecurityType.WPA3
+                WifiInfo.SECURITY_TYPE_PSK -> WifiSecurityType.WPA2
+                WifiInfo.SECURITY_TYPE_EAP,
+                WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE,
+                WifiInfo.SECURITY_TYPE_EAP_WPA3_ENTERPRISE_192_BIT -> WifiSecurityType.ENTERPRISE
+                WifiInfo.SECURITY_TYPE_WEP -> WifiSecurityType.WEP
+                WifiInfo.SECURITY_TYPE_OPEN -> WifiSecurityType.OPEN
+                WifiInfo.SECURITY_TYPE_OWE -> WifiSecurityType.OWE
+                else -> WifiSecurityType.UNKNOWN
+            }
+            if (mapped != WifiSecurityType.UNKNOWN) return mapped
+        }
+
+        val scanResults = runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
+        val matching = scanResults.firstOrNull { sr ->
+            bssid != "--:--:--:--:--:--" && sr.BSSID.equals(bssid, ignoreCase = true)
+        } ?: scanResults.firstOrNull { sr ->
+            @Suppress("DEPRECATION")
+            val srSsid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                sr.wifiSsid?.toString()?.trim('"')
+            } else {
+                sr.SSID
+            }
+            srSsid == ssid
+        }
+        val caps = matching?.capabilities?.uppercase(Locale.US) ?: return WifiSecurityType.UNKNOWN
+        return when {
+            "SAE" in caps || "WPA3" in caps -> WifiSecurityType.WPA3
+            "WPA2" in caps || "RSN" in caps -> WifiSecurityType.WPA2
+            "EAP" in caps -> WifiSecurityType.ENTERPRISE
+            "WPA" in caps -> WifiSecurityType.WPA
+            "WEP" in caps -> WifiSecurityType.WEP
+            "ESS" in caps -> WifiSecurityType.OPEN
+            else -> WifiSecurityType.UNKNOWN
+        }
+    }
+
+    private fun securityAuditNoteFor(type: WifiSecurityType): LocalizedText = when (type) {
+        WifiSecurityType.WPA3 -> LocalizedText(
+            es = "Cifrado moderno SAE con protección contra ataques de diccionario offline.",
+            en = "Modern SAE encryption with protection against offline dictionary attacks.",
+        )
+        WifiSecurityType.WPA2 -> LocalizedText(
+            es = "Cifrado estándar AES/CCMP seguro para uso doméstico y profesional.",
+            en = "Standard AES/CCMP encryption suitable for home and professional networks.",
+        )
+        WifiSecurityType.ENTERPRISE -> LocalizedText(
+            es = "Autenticación 802.1X empresarial activa.",
+            en = "Enterprise 802.1X authentication active.",
+        )
+        WifiSecurityType.WPA -> LocalizedText(
+            es = "Protocolo TKIP obsoleto; limita velocidad Wi-Fi y es vulnerable.",
+            en = "Deprecated TKIP cipher; throttles Wi-Fi throughput and has weak security.",
+        )
+        WifiSecurityType.WEP -> LocalizedText(
+            es = "Vulnerable en minutos; actualiza el router a WPA2/WPA3 urgente.",
+            en = "Crackable in minutes; upgrade your router to WPA2/WPA3 immediately.",
+        )
+        WifiSecurityType.OPEN -> LocalizedText(
+            es = "Tráfico sin cifrado en el aire; usa VPN o evita datos sensibles.",
+            en = "Unencrypted over-the-air traffic; use a VPN or avoid sensitive data.",
+        )
+        WifiSecurityType.OWE -> LocalizedText(
+            es = "Red abierta con cifrado oportunista inalámbrico.",
+            en = "Open network protected with Opportunistic Wireless Encryption.",
+        )
+        WifiSecurityType.UNKNOWN -> LocalizedText(
+            es = "Concede permisos de ubicación/Wi-Fi para auditar el cifrado.",
+            en = "Grant Location/Wi-Fi permissions to audit network encryption.",
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -598,16 +808,16 @@ class WifiMonitorDataSource(
 
     @Suppress("DEPRECATION")
     private fun getLegacyLocalIp(): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return "---.---.---.---"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return NetworkAddressUtils.UNKNOWN_IP_PLACEHOLDER
         val ipInt = runCatching { wifiManager.connectionInfo.ipAddress }.getOrDefault(0)
-        return if (ipInt != 0) intToIpv4(ipInt) else "---.---.---.---"
+        return if (ipInt != 0) intToIpv4(ipInt) else NetworkAddressUtils.UNKNOWN_IP_PLACEHOLDER
     }
 
     @Suppress("DEPRECATION")
     private fun getLegacyGatewayIp(): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return "---.---.---.---"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return NetworkAddressUtils.UNKNOWN_IP_PLACEHOLDER
         val gwInt = runCatching { wifiManager.dhcpInfo.gateway }.getOrDefault(0)
-        return if (gwInt != 0) intToIpv4(gwInt) else "---.---.---.---"
+        return if (gwInt != 0) intToIpv4(gwInt) else NetworkAddressUtils.UNKNOWN_IP_PLACEHOLDER
     }
 
     @Suppress("DEPRECATION")
@@ -617,6 +827,7 @@ class WifiMonitorDataSource(
         return listOf(dhcp.dns1, dhcp.dns2)
             .filter { it != 0 }
             .map(::intToIpv4)
+            .filter { NetworkAddressUtils.isValidUsableIpv4(it) }
     }
 
     private fun intToIpv4(ip: Int): String {

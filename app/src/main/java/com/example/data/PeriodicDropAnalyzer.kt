@@ -2,6 +2,7 @@ package com.example.data
 
 import com.example.model.AnomalyType
 import com.example.model.FaultScope
+import com.example.model.LocalizedText
 import com.example.model.PeriodicDiagnosticAlert
 import com.example.model.StabilityAnomalyEvent
 import com.example.model.StabilityTargetPreset
@@ -12,11 +13,6 @@ import kotlin.math.sqrt
 
 object PeriodicDropAnalyzer {
 
-    /**
-     * Groups closely-spaced failures (<= 3.5 s apart) into single outage episodes,
-     * then checks whether at least 3 episodes repeat at a consistent period
-     * (e.g., ~30 seconds microcuts).
-     */
     fun analyze(
         events: List<StabilityAnomalyEvent>,
         preset: StabilityTargetPreset,
@@ -26,7 +22,6 @@ object PeriodicDropAnalyzer {
         if (events.size < 3) return null
 
         val sorted = events.sortedBy { it.timestampMs }
-        // Prioritize packet loss episodes; if fewer than 3 losses, also include latency spikes
         val lossOnly = sorted.filter { it.type == AnomalyType.PACKET_LOSS }
         val candidates = if (clusterEpisodes(lossOnly).size >= 3) lossOnly else sorted
         val episodes = clusterEpisodes(candidates)
@@ -38,7 +33,6 @@ object PeriodicDropAnalyzer {
 
         if (intervalsSec.size < 2) return null
 
-        // Examine recent intervals (last 6 intervals) so old glitches don't mask a newly started pattern
         val recentIntervals = intervalsSec.takeLast(6)
         val meanSec = recentIntervals.average()
         val variance = recentIntervals.map { (it - meanSec).pow(2) }.average()
@@ -52,22 +46,34 @@ object PeriodicDropAnalyzer {
         val scope = determineFaultScope(preset, recentEpisodes)
 
         val formattedPeriod = String.format(Locale.US, "%.1f", meanSec)
-        val headline = "Patrón periódico detectado: anomalías cada ~$formattedPeriod s"
+        val formattedStdDev = String.format(Locale.US, "%.1f", stdDev)
+        val headline = LocalizedText(
+            es = "Patrón periódico detectado: anomalías cada ~$formattedPeriod s",
+            en = "Periodic pattern detected: anomalies every ~$formattedPeriod s",
+        )
 
         val detail = when (scope) {
             FaultScope.WIFI_LOCAL -> {
                 if (preset == StabilityTargetPreset.DUAL && secondaryHost != null) {
-                    "Tanto el router ($secondaryHost) como Internet ($primaryHost) fallaron al mismo tiempo. El problema ocurre entre el móvil y el router (Wi-Fi local, ahorro energético o renovación DHCP)."
+                    LocalizedText(
+                        es = "Tanto el router ($secondaryHost) como Internet ($primaryHost) fallaron al mismo tiempo. El problema ocurre entre el móvil y el router (Wi-Fi local, ahorro energético o renovación DHCP).",
+                        en = "Both router ($secondaryHost) and Internet ($primaryHost) dropped simultaneously. Issue is between device and router (local Wi-Fi, power save, or DHCP renewal).",
+                    )
                 } else {
-                    "Las caídas ocurren directamente contra la puerta de enlace ($primaryHost). El fallo está entre el dispositivo y el router (Wi-Fi / canal / DHCP)."
+                    LocalizedText(
+                        es = "Las caídas ocurren directamente contra la puerta de enlace ($primaryHost). El fallo está entre el dispositivo y el router (Wi-Fi / canal / DHCP).",
+                        en = "Drops occur directly against gateway ($primaryHost). Fault is between device and router (Wi-Fi / channel / DHCP).",
+                    )
                 }
             }
-            FaultScope.ISP_EXTERNAL -> {
-                "El router ($secondaryHost) permaneció estable (0% caída simultánea) mientras $primaryHost falló cada ~$formattedPeriod s. El fallo ocurre fuera del router (ISP, módem o enlace WAN)."
-            }
-            FaultScope.UNDETERMINED -> {
-                "Se detectaron ${recentEpisodes.size} eventos regulares contra $primaryHost (±${String.format(Locale.US, "%.1f", stdDev)} s). Ejecuta el modo 'Dual: Router + 1.1.1.1' para aislar si el corte ocurre en tu Wi-Fi o en tu ISP."
-            }
+            FaultScope.ISP_EXTERNAL -> LocalizedText(
+                es = "El router ($secondaryHost) permaneció estable (0% caída simultánea) mientras $primaryHost falló cada ~$formattedPeriod s. El fallo ocurre fuera del router (ISP, módem o enlace WAN).",
+                en = "Router ($secondaryHost) stayed stable (0% simultaneous loss) while $primaryHost failed every ~$formattedPeriod s. Fault is upstream of router (ISP, modem, or WAN link).",
+            )
+            FaultScope.UNDETERMINED -> LocalizedText(
+                es = "Se detectaron ${recentEpisodes.size} eventos regulares contra $primaryHost (±$formattedStdDev s). Usa el modo 'Dual: Router + 1.1.1.1' para aislar Wi-Fi vs ISP.",
+                en = "${recentEpisodes.size} regular events detected against $primaryHost (±$formattedStdDev s). Use 'Dual: Router + 1.1.1.1' to isolate Wi-Fi vs ISP.",
+            )
         }
 
         return PeriodicDiagnosticAlert(

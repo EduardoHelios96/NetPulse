@@ -11,7 +11,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -21,28 +23,33 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.DataUsage
 import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Radar
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Wifi
-import androidx.compose.material.icons.rounded.DataUsage
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,38 +62,58 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.configureAppCheck
+import com.example.i18n.AppLanguage
+import com.example.i18n.AppStrings
+import com.example.i18n.LocalAppStrings
+import com.example.i18n.stringsFor
+import com.example.ui.components.AiDiagnosticSheet
 import com.example.ui.components.StatusPill
 import com.example.ui.screens.LanScannerScreen
-import com.example.ui.screens.SpeedTestScreen
-import com.example.ui.screens.StabilityTestScreen
-import com.example.ui.screens.TrafficMonitorScreen
+import com.example.ui.screens.MitigationScreen
+import com.example.ui.screens.NetworkProbesScreen
+import com.example.ui.screens.SpeedTrafficScreen
 import com.example.ui.screens.WifiMonitorScreen
+import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalTelemetryColors
 import com.example.ui.theme.NetPulseTheme
 import com.example.viewmodel.NetPulseViewModel
 
 private enum class NetPulseDestination(
-    val labelRes: Int,
     val selectedIcon: ImageVector,
     val unselectedIcon: ImageVector,
 ) {
-    WIFI(R.string.nav_wifi, Icons.Rounded.Wifi, Icons.Outlined.Wifi),
-    LAN(R.string.nav_lan, Icons.Rounded.Radar, Icons.Outlined.Radar),
-    TRAFFIC(R.string.nav_traffic, Icons.Rounded.DataUsage, Icons.Outlined.DataUsage),
-    STABILITY(R.string.nav_stability, Icons.Rounded.MonitorHeart, Icons.Outlined.MonitorHeart),
-    SPEED(R.string.nav_speed, Icons.Rounded.Speed, Icons.Outlined.Speed),
+    WIFI(Icons.Rounded.Wifi, Icons.Outlined.Wifi),
+    LAN(Icons.Rounded.Radar, Icons.Outlined.Radar),
+    PROBES(Icons.Rounded.MonitorHeart, Icons.Outlined.MonitorHeart),
+    MITIGATION(Icons.Rounded.Shield, Icons.Outlined.Shield),
+    SPEED(Icons.Rounded.Speed, Icons.Outlined.Speed),
+    ;
+
+    fun label(strings: AppStrings): String = when (this) {
+        WIFI -> strings.navWifi
+        LAN -> strings.navLan
+        PROBES -> strings.navProbes
+        MITIGATION -> strings.navMitigation
+        SPEED -> strings.navSpeed
+    }
 }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
             NetPulseTheme {
@@ -105,13 +132,25 @@ fun NetPulseAnalyzerApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     val telemetry = LocalTelemetryColors.current
 
+    val language by viewModel.language.collectAsStateWithLifecycle()
     val wifiState by viewModel.wifiState.collectAsStateWithLifecycle()
+    val channelState by viewModel.channelState.collectAsStateWithLifecycle()
     val lanState by viewModel.lanState.collectAsStateWithLifecycle()
-    val trafficState by viewModel.trafficState.collectAsStateWithLifecycle()
+    val portScanState by viewModel.portScanState.collectAsStateWithLifecycle()
     val stabilityState by viewModel.stabilityState.collectAsStateWithLifecycle()
+    val tracerouteState by viewModel.tracerouteState.collectAsStateWithLifecycle()
+    val dnsState by viewModel.dnsState.collectAsStateWithLifecycle()
+    val mitigationState by viewModel.mitigationState.collectAsStateWithLifecycle()
+    val dnsLeakState by viewModel.dnsLeakState.collectAsStateWithLifecycle()
+    val tlsAuditState by viewModel.tlsAuditState.collectAsStateWithLifecycle()
+    val trafficState by viewModel.trafficState.collectAsStateWithLifecycle()
     val speedState by viewModel.speedState.collectAsStateWithLifecycle()
+    val aiState by viewModel.aiState.collectAsStateWithLifecycle()
+
+    val appStrings = stringsFor(language)
 
     var selectedTab by rememberSaveable { mutableStateOf(NetPulseDestination.WIFI) }
+    var showAiSheet by rememberSaveable { mutableStateOf(false) }
 
     val requiredPermissions = buildList {
         add(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -147,6 +186,10 @@ fun NetPulseAnalyzerApp(
         context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
     }
 
+    val openWifiSettings = {
+        context.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+    }
+
     val openAppSettings = {
         val intent = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -155,136 +198,225 @@ fun NetPulseAnalyzerApp(
         context.startActivity(intent)
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val useNavigationRail = maxWidth >= 600.dp
+    CompositionLocalProvider(LocalAppStrings provides appStrings) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val useNavigationRail = maxWidth >= 600.dp
 
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            contentWindowInsets = WindowInsets.safeDrawing,
-            topBar = {
-                TopAppBar(
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Rounded.MonitorHeart,
-                                contentDescription = null,
-                                tint = telemetry.cyan,
-                                modifier = Modifier.size(22.dp),
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                contentWindowInsets = WindowInsets.safeDrawing,
+                topBar = {
+                    TopAppBar(
+                        title = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MonitorHeart,
+                                    contentDescription = null,
+                                    tint = telemetry.cyan,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.app_name),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                        actions = {
+                            OutlinedButton(
+                                onClick = {
+                                    val next = if (language == AppLanguage.ES) AppLanguage.EN else AppLanguage.ES
+                                    viewModel.setLanguage(next)
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("language_toggle_button"),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                border = BorderStroke(1.dp, telemetry.cardBorder),
+                            ) {
+                                Text(
+                                    text = buildAnnotatedString {
+                                        withStyle(
+                                            SpanStyle(
+                                                color = if (language == AppLanguage.ES) telemetry.cyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontWeight = if (language == AppLanguage.ES) FontWeight.Bold else FontWeight.Normal,
+                                            ),
+                                        ) {
+                                            append("ES")
+                                        }
+                                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                                            append(" | ")
+                                        }
+                                        withStyle(
+                                            SpanStyle(
+                                                color = if (language == AppLanguage.EN) telemetry.cyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                fontWeight = if (language == AppLanguage.EN) FontWeight.Bold else FontWeight.Normal,
+                                            ),
+                                        ) {
+                                            append("EN")
+                                        }
+                                    },
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { showAiSheet = true },
+                                modifier = Modifier.testTag("ai_diagnose_topbar_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = appStrings.aiDiagnoseDesc,
+                                    tint = telemetry.cyan,
+                                )
+                            }
+
+                            StatusPill(
+                                label = if (wifiState.isConnected) "${wifiState.rssiDbm} dBm" else appStrings.offlineLabel,
+                                color = if (wifiState.isConnected) telemetry.emerald else telemetry.red,
+                                modifier = Modifier.padding(end = 10.dp),
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = stringResource(R.string.app_name),
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.background,
+                            titleContentColor = MaterialTheme.colorScheme.onBackground,
+                        ),
+                    )
+                },
+                bottomBar = {
+                    if (!useNavigationRail) {
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                        ) {
+                            NetPulseDestination.entries.forEach { dest ->
+                                val selected = selectedTab == dest
+                                val label = dest.label(appStrings)
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { selectedTab = dest },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                            contentDescription = label,
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("nav_${dest.name.lowercase()}"),
+                                )
+                            }
                         }
-                    },
-                    actions = {
-                        StatusPill(
-                            label = if (wifiState.isConnected) "${wifiState.rssiDbm} dBm" else "OFFLINE",
-                            color = if (wifiState.isConnected) telemetry.emerald else telemetry.red,
-                            modifier = Modifier.padding(end = 12.dp),
+                    }
+                },
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                ) {
+                    if (useNavigationRail) {
+                        NavigationRail(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                        ) {
+                            NetPulseDestination.entries.forEach { dest ->
+                                val selected = selectedTab == dest
+                                val label = dest.label(appStrings)
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { selectedTab = dest },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                                            contentDescription = label,
+                                        )
+                                    },
+                                    label = { Text(label, maxLines = 1) },
+                                    modifier = Modifier.testTag("nav_${dest.name.lowercase()}"),
+                                )
+                            }
+                        }
+                    }
+
+                    when (selectedTab) {
+                        NetPulseDestination.WIFI -> WifiMonitorScreen(
+                            state = wifiState,
+                            channelState = channelState,
+                            onScanChannels = viewModel::scanWifiChannels,
+                            onRequestPermissions = { permissionLauncher.launch(requiredPermissions) },
+                            onOpenLocationSettings = openLocationSettings,
+                            onOpenAppSettings = openAppSettings,
                         )
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                        titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    ),
-                )
-            },
-            bottomBar = {
-                if (!useNavigationRail) {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ) {
-                        NetPulseDestination.entries.forEach { dest ->
-                            val selected = selectedTab == dest
-                            val label = stringResource(dest.labelRes)
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { selectedTab = dest },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = label,
-                                    )
-                                },
-                                label = {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        maxLines = 1,
-                                    )
-                                },
-                                modifier = Modifier.testTag("nav_${dest.name.lowercase()}"),
-                            )
-                        }
+                        NetPulseDestination.LAN -> LanScannerScreen(
+                            state = lanState,
+                            portScanState = portScanState,
+                            onStartScan = viewModel::startLanScan,
+                            onCancelScan = viewModel::cancelLanScan,
+                            onTrustAllDevices = viewModel::trustAllLanDevices,
+                            onDeviceClick = viewModel::openDevicePortScan,
+                            onDismissPortScan = viewModel::dismissPortScan,
+                        )
+                        NetPulseDestination.PROBES -> NetworkProbesScreen(
+                            stabilityState = stabilityState,
+                            tracerouteState = tracerouteState,
+                            dnsState = dnsState,
+                            gatewayIp = wifiState.gatewayIp,
+                            onSelectPreset = viewModel::selectStabilityPreset,
+                            onCustomHostChange = viewModel::updateStabilityCustomHost,
+                            onIntervalChange = viewModel::updateStabilityInterval,
+                            onToggleStabilityRun = viewModel::toggleStabilityTest,
+                            onClearStabilityHistory = viewModel::clearStabilityHistory,
+                            onToggleBackgroundMonitoring = viewModel::setBackgroundMonitoringEnabled,
+                            onToggleMicrocutAlerts = viewModel::setMicrocutAlertsEnabled,
+                            onWriteReportToUri = viewModel::writeReportToUri,
+                            onCreateShareReportUri = viewModel::createShareableReportUri,
+                            onTracerouteTargetChange = viewModel::updateTracerouteTarget,
+                            onStartTraceroute = viewModel::startTraceroute,
+                            onCancelTraceroute = viewModel::cancelTraceroute,
+                            onDnsDomainChange = viewModel::updateDnsBenchmarkDomain,
+                            onRunDnsBenchmark = viewModel::runDnsBenchmark,
+                        )
+                        NetPulseDestination.MITIGATION -> MitigationScreen(
+                            state = mitigationState,
+                            dnsLeakState = dnsLeakState,
+                            tlsAuditState = tlsAuditState,
+                            onToggleWifiLock = viewModel::toggleWifiLock,
+                            onToggleKeepAlive = viewModel::toggleKeepAlive,
+                            onRefreshLink = viewModel::refreshLinkAndSockets,
+                            onOpenNetworkSettings = openWifiSettings,
+                            onRunDnsLeakAudit = viewModel::runDnsLeakAudit,
+                            onUpdateTlsHosts = viewModel::updateTlsHosts,
+                            onRunTlsAudit = viewModel::runTlsIntegrityAudit,
+                        )
+                        NetPulseDestination.SPEED -> SpeedTrafficScreen(
+                            speedState = speedState,
+                            trafficState = trafficState,
+                            onStartSpeedTest = viewModel::startSpeedTest,
+                            onCancelSpeedTest = viewModel::cancelSpeedTest,
+                            onUpdateEndpoints = viewModel::updateSpeedEndpoints,
+                            onResetEndpoints = viewModel::resetSpeedEndpointsToDefault,
+                            onResetTrafficSession = viewModel::resetTrafficSession,
+                        )
                     }
-                }
-            },
-        ) { innerPadding ->
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-            ) {
-                if (useNavigationRail) {
-                    NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                    ) {
-                        NetPulseDestination.entries.forEach { dest ->
-                            val selected = selectedTab == dest
-                            val label = stringResource(dest.labelRes)
-                            NavigationRailItem(
-                                selected = selected,
-                                onClick = { selectedTab = dest },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                                        contentDescription = label,
-                                    )
-                                },
-                                label = { Text(label) },
-                                modifier = Modifier.testTag("nav_${dest.name.lowercase()}"),
-                            )
-                        }
-                    }
-                }
-
-                when (selectedTab) {
-                    NetPulseDestination.WIFI -> WifiMonitorScreen(
-                        state = wifiState,
-                        onRequestPermissions = { permissionLauncher.launch(requiredPermissions) },
-                        onOpenLocationSettings = openLocationSettings,
-                        onOpenAppSettings = openAppSettings,
-                    )
-                    NetPulseDestination.LAN -> LanScannerScreen(
-                        state = lanState,
-                        onStartScan = viewModel::startLanScan,
-                        onCancelScan = viewModel::cancelLanScan,
-                    )
-                    NetPulseDestination.TRAFFIC -> TrafficMonitorScreen(
-                        state = trafficState,
-                        onResetSession = viewModel::resetTrafficSession,
-                    )
-                    NetPulseDestination.STABILITY -> StabilityTestScreen(
-                        state = stabilityState,
-                        gatewayIp = wifiState.gatewayIp,
-                        onSelectPreset = viewModel::selectStabilityPreset,
-                        onCustomHostChange = viewModel::updateStabilityCustomHost,
-                        onIntervalChange = viewModel::updateStabilityInterval,
-                        onToggleRun = viewModel::toggleStabilityTest,
-                        onClearHistory = viewModel::clearStabilityHistory,
-                    )
-                    NetPulseDestination.SPEED -> SpeedTestScreen(
-                        state = speedState,
-                        onStartTest = viewModel::startSpeedTest,
-                        onCancelTest = viewModel::cancelSpeedTest,
-                        onUpdateEndpoints = viewModel::updateSpeedEndpoints,
-                        onResetEndpoints = viewModel::resetSpeedEndpointsToDefault,
-                    )
                 }
             }
+        }
+
+        if (showAiSheet) {
+            AiDiagnosticSheet(
+                aiState = aiState,
+                onAnalyze = viewModel::analyzeCurrentNetworkWithAi,
+                onDismiss = { showAiSheet = false },
+            )
         }
     }
 }

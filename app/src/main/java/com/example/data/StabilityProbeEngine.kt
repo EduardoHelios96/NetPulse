@@ -1,10 +1,14 @@
 package com.example.data
 
 import com.example.model.AnomalyType
+import com.example.model.LocalizedText
 import com.example.model.PingSample
+import com.example.model.SampleStatus
 import com.example.model.StabilityAnomalyEvent
+import com.example.model.StabilityExportSample
 import com.example.model.StabilityTargetPreset
 import com.example.model.StabilityUiState
+import com.example.model.WifiTelemetryState
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -28,9 +32,13 @@ import kotlinx.coroutines.launch
 
 class StabilityProbeEngine(
     private val scope: CoroutineScope,
+    private val telemetrySnapshotProvider: () -> WifiTelemetryState = { WifiTelemetryState() },
 ) {
     private val _state = MutableStateFlow(StabilityUiState())
     val state: StateFlow<StabilityUiState> = _state.asStateFlow()
+
+    private val exportBufferLock = Any()
+    private val exportBuffer = ArrayDeque<StabilityExportSample>(MAX_EXPORT_BUFFER)
 
     private var probeJob: Job? = null
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
@@ -56,10 +64,32 @@ class StabilityProbeEngine(
         _state.update { it.copy(intervalMs = intervalMs.coerceIn(500, 1000)) }
     }
 
+    fun setKeepRunningInBackground(enabled: Boolean) {
+        _state.update { it.copy(keepRunningInBackground = enabled) }
+    }
+
+    fun setBackgroundServiceActive(active: Boolean) {
+        _state.update { it.copy(isBackgroundServiceActive = active) }
+    }
+
+    fun setMicrocutAlertsEnabled(enabled: Boolean) {
+        _state.update { it.copy(microcutAlertsEnabled = enabled) }
+    }
+
+    fun getExportSamplesSnapshot(): List<StabilityExportSample> =
+        synchronized(exportBufferLock) {
+            exportBuffer.toList()
+        }
+
     fun clearHistory() {
         if (_state.value.isRunning) return
+        synchronized(exportBufferLock) {
+            exportBuffer.clear()
+        }
         _state.update {
             it.copy(
+                startedAtMs = null,
+                exportSampleCount = 0,
                 samples = emptyList(),
                 anomalyHistory = emptyList(),
                 currentLatencyMs = null,
@@ -78,45 +108,58 @@ class StabilityProbeEngine(
         }
     }
 
-    fun start(gatewayIp: String) {
+    fun start(gatewayIp: String): Boolean {
         stop()
         val snapshot = _state.value
-        val validGateway = gatewayIp.takeIf { it.count { c -> c == '.' } == 3 && !it.contains('-') }
+        val validGateway = gatewayIp.trim().takeIf { NetworkAddressUtils.isValidUsableIpv4(it) }
 
         val (primaryHost, secondaryHost) = when (snapshot.selectedPreset) {
             StabilityTargetPreset.GATEWAY -> {
                 if (validGateway == null) {
                     _state.update {
-                        it.copy(errorMessage = "Gateway no disponible. Conéctate a una red Wi-Fi.")
+                        it.copy(
+                            errorMessage = LocalizedText(
+                                es = "IP de Router no disponible (0.0.0.0 o sin puerta de enlace). Elige Cloudflare 1.1.1.1 o Google 8.8.8.8.",
+                                en = "Router IP unavailable (0.0.0.0 or no gateway). Select Cloudflare 1.1.1.1 or Google 8.8.8.8.",
+                            ),
+                        )
                     }
-                    return
+                    return false
                 }
                 validGateway to null
             }
             StabilityTargetPreset.CLOUDFLARE -> "1.1.1.1" to null
             StabilityTargetPreset.GOOGLE -> "8.8.8.8" to null
             StabilityTargetPreset.DUAL -> {
-                if (validGateway == null) {
-                    _state.update {
-                        it.copy(errorMessage = "Se necesita Gateway Wi-Fi activo para el modo Dual.")
-                    }
-                    return
-                }
                 "1.1.1.1" to validGateway
             }
             StabilityTargetPreset.CUSTOM -> {
                 val custom = snapshot.customHost.trim()
-                if (custom.isBlank()) {
-                    _state.update { it.copy(errorMessage = "Ingresa una IP o dominio válido.") }
-                    return
+                if (custom.isBlank() || custom == "0.0.0.0") {
+                    _state.update {
+                        it.copy(
+                            errorMessage = LocalizedText(
+                                es = "Ingresa una IP o dominio válido (distinto de 0.0.0.0).",
+                                en = "Enter a valid IP or domain (not 0.0.0.0).",
+                            ),
+                        )
+                    }
+                    return false
                 }
                 custom to null
             }
         }
 
+        synchronized(exportBufferLock) {
+            exportBuffer.clear()
+        }
+
+        val sessionStartMs = System.currentTimeMillis()
         _state.update {
             it.copy(
                 isRunning = true,
+                startedAtMs = sessionStartMs,
+                exportSampleCount = 0,
                 resolvedPrimaryHost = primaryHost,
                 resolvedSecondaryHost = secondaryHost,
                 samples = emptyList(),
@@ -225,6 +268,33 @@ class StabilityProbeEngine(
                 val maxRtt = rttValues.maxOrNull()
                 val jitter = if (jitterDeltas.isNotEmpty()) jitterDeltas.average() else 0.0
 
+                val wifiSnapshot = telemetrySnapshotProvider()
+                val exportSample = StabilityExportSample(
+                    sequence = sequence,
+                    timestampMs = nowMs,
+                    timestampIso = StabilityReportFormatter.formatTimestamp(nowMs),
+                    targetHost = primaryHost,
+                    latencyMs = primaryResult,
+                    jitterMs = jitter,
+                    status = when {
+                        isLost -> SampleStatus.TIMEOUT
+                        isSpike -> SampleStatus.SPIKE
+                        else -> SampleStatus.OK
+                    },
+                    rssiDbm = wifiSnapshot.rssiDbm,
+                    wifiChannel = wifiSnapshot.channelNumber,
+                    secondaryHost = secondaryHost,
+                    secondaryLatencyMs = secondaryResult,
+                    secondaryLost = secondaryLost,
+                )
+                val bufferedCount = synchronized(exportBufferLock) {
+                    if (exportBuffer.size >= MAX_EXPORT_BUFFER) {
+                        exportBuffer.removeFirst()
+                    }
+                    exportBuffer.addLast(exportSample)
+                    exportBuffer.size
+                }
+
                 _state.update { cur ->
                     val updatedAnomalies = if (newAnomaly != null) {
                         (cur.anomalyHistory + newAnomaly).takeLast(200)
@@ -238,6 +308,7 @@ class StabilityProbeEngine(
                         secondaryHost = secondaryHost,
                     )
                     cur.copy(
+                        exportSampleCount = bufferedCount,
                         samples = (cur.samples + sample).takeLast(90),
                         anomalyHistory = updatedAnomalies,
                         currentLatencyMs = primaryResult,
@@ -260,6 +331,7 @@ class StabilityProbeEngine(
                 delay(remainingDelay)
             }
         }
+        return true
     }
 
     fun stop() {
@@ -288,7 +360,6 @@ class StabilityProbeEngine(
                 if (icmp != null) {
                     ProbeOutcome(icmp, ProbeTransport.ICMP)
                 } else {
-                    // Fallback cleanly for hosts/emulators where ICMP is filtered
                     val candidates = listOf(
                         53 to ProbeTransport.TCP_53,
                         443 to ProbeTransport.TCP_443,
@@ -300,7 +371,6 @@ class StabilityProbeEngine(
                             return ProbeOutcome(rtt, mode)
                         }
                     }
-                    // Keep AUTO so next attempt can still detect when link recovers
                     ProbeOutcome(null, ProbeTransport.AUTO)
                 }
             }
@@ -337,5 +407,9 @@ class StabilityProbeEngine(
             }
             ((System.nanoTime() - startNs) / 1_000_000.0).coerceAtLeast(0.2)
         }.getOrNull()
+    }
+
+    companion object {
+        const val MAX_EXPORT_BUFFER = 3600
     }
 }

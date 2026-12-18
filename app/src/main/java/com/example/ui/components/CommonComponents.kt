@@ -34,9 +34,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.example.R
+import com.example.i18n.LocalAppStrings
 import com.example.model.DiagnosticSeverity
 import com.example.ui.theme.LocalTelemetryColors
 import java.util.Locale
@@ -66,6 +67,8 @@ fun SectionHeader(
     title: String,
     subtitle: String? = null,
     icon: ImageVector? = null,
+    titleStyle: TextStyle = MaterialTheme.typography.titleLarge,
+    titleMaxLines: Int = 2,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     Row(
@@ -91,8 +94,10 @@ fun SectionHeader(
             Column {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleLarge,
+                    style = titleStyle,
                     color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = titleMaxLines,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 if (subtitle != null) {
                     Text(
@@ -103,7 +108,10 @@ fun SectionHeader(
                 }
             }
         }
-        trailing?.invoke()
+        if (trailing != null) {
+            Spacer(modifier = Modifier.width(8.dp))
+            trailing()
+        }
     }
 }
 
@@ -177,6 +185,7 @@ fun PermissionBanner(
     onOpenAppSettings: () -> Unit,
 ) {
     val telemetry = LocalTelemetryColors.current
+    val strings = LocalAppStrings.current
     if (!hasLocationPermission) {
         CyberCard(
             borderColor = telemetry.amber.copy(alpha = 0.6f),
@@ -190,14 +199,14 @@ fun PermissionBanner(
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = stringResource(R.string.permission_banner_title),
+                    text = strings.permissionTitle,
                     style = MaterialTheme.typography.titleMedium,
                     color = telemetry.amber,
                 )
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = stringResource(R.string.permission_banner_body),
+                text = strings.permissionBody,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
             )
@@ -207,10 +216,10 @@ fun PermissionBanner(
                     onClick = onRequestPermissions,
                     colors = ButtonDefaults.buttonColors(containerColor = telemetry.amber),
                 ) {
-                    Text(stringResource(R.string.permission_grant_cta), color = Color.Black)
+                    Text(strings.permissionGrant, color = Color.Black)
                 }
                 OutlinedButton(onClick = onOpenAppSettings) {
-                    Text(stringResource(R.string.permission_settings_cta))
+                    Text(strings.permissionSettings)
                 }
             }
         }
@@ -228,7 +237,7 @@ fun PermissionBanner(
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
-                    text = stringResource(R.string.location_off_banner),
+                    text = strings.locationOffBanner,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f),
@@ -236,7 +245,7 @@ fun PermissionBanner(
             }
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedButton(onClick = onOpenLocationSettings) {
-                Text("Activar Ubicación")
+                Text(strings.enableLocation)
             }
         }
         Spacer(modifier = Modifier.height(12.dp))
